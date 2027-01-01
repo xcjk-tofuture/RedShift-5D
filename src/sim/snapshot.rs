@@ -989,6 +989,14 @@ impl GameSnapshot {
         self.scenario_resources.take()
     }
 
+    pub fn scenario_resources_mut(&mut self) -> Option<&mut SavedScenarioResources> {
+        self.scenario_resources.as_mut()
+    }
+
+    pub fn reserialize(&self) -> Result<Vec<u8>, save_codec::Error> {
+        save_codec::serialize(self)
+    }
+
     /// Test-only constructor for deliberately synthetic envelope metadata.
     #[cfg(any(test, feature = "test-support"))]
     pub fn save(

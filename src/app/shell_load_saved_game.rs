@@ -109,6 +109,20 @@ impl App {
         }
     }
 
+    fn show_load_saved_game_convert_confirm(state: &mut AppState, path: PathBuf) {
+        let affirmative = state.csf_label("GUI:Yes", "Yes");
+        let negative = Some(state.csf_label("GUI:No", "No"));
+        let body = crate::i18n::tr("VERA:ConvertSaveConfirmText").replace("\\n", "\n");
+        if let Some(browser) = state.frontend.load_saved_game.as_mut() {
+            browser.show_prompt(SavedSeedPrompt {
+                purpose: SavedSeedPromptPurpose::ConfirmConvert { file_name: path },
+                body,
+                affirmative,
+                negative,
+            });
+        }
+    }
+
     fn apply_load_saved_game_input(
         state: &mut AppState,
         results: Vec<BrowserInputResult<PathBuf>>,
@@ -119,11 +133,23 @@ impl App {
                 // (0x00613667..0x00613771); a row press GenericClick.
                 BrowserInputResult::Cue(cue) => Self::play_page_cue(state, cue),
                 // The page's status help follows the cursor again at once.
-                BrowserInputResult::PromptAnswer(_) => {
-                    if let Some(browser) = state.frontend.load_saved_game.as_mut() {
-                        browser.take_prompt();
-                    }
+                BrowserInputResult::PromptAnswer(affirmative) => {
+                    let prompt = state
+                        .frontend
+                        .load_saved_game
+                        .as_mut()
+                        .and_then(|browser| browser.take_prompt());
                     Self::load_saved_game_pointer(state, None);
+                    if affirmative
+                        && let Some(SavedSeedPrompt {
+                            purpose: SavedSeedPromptPurpose::ConfirmConvert { file_name },
+                            ..
+                        }) = prompt
+                    {
+                        crate::app::persistence::commands::request_saved_game_conversion(
+                            state, file_name,
+                        );
+                    }
                 }
                 BrowserInputResult::Outcome(SavedSeedOutcome::Close) => {
                     let slide =
@@ -143,7 +169,7 @@ impl App {
                     }
                 }
                 BrowserInputResult::Outcome(SavedSeedOutcome::Convert(path)) => {
-                    crate::app::persistence::commands::request_saved_game_conversion(state, path);
+                    Self::show_load_saved_game_convert_confirm(state, path);
                 }
                 BrowserInputResult::Outcome(_) => {}
             }
@@ -293,6 +319,9 @@ fn saved_game_row(
         && crate::app::persistence::SaveRepository::can_migrate(&entry.header);
     let description = if loadable {
         entry.header.description
+    } else if migratable {
+        let convertible_tag = crate::i18n::tr("VERA:SaveFromOtherVersionConvertible");
+        format!("{} {convertible_tag}", entry.header.description)
     } else {
         format!("{} {other_version}", entry.header.description)
     };
@@ -373,5 +402,31 @@ mod tests {
                 .all(|row| row.file_name.is_none()),
             "Save offers only the new slot"
         );
+
+        // An older layout-hashed save (top bit set, layout != current) is marked
+        // as experimentally convertible in Load mode and flips the action button to Convert.
+        let mut convertible_header = GameSnapshot::read_header(&bytes).unwrap();
+        convertible_header.layout ^= 1;
+        let convertible_entry = crate::app::persistence::SaveEntry {
+            path: PathBuf::from("older_hashed.sav"),
+            header: convertible_header,
+        };
+        let load_browser = SavedSeedBrowserState::open_rows(
+            SavedSeedMode::Load,
+            vec![saved_game_row(
+                convertible_entry,
+                6,
+                SavedSeedMode::Load,
+                "(other version)",
+            )],
+            "Current".into(),
+            "[EMPTY SLOT]".into(),
+            9,
+            4,
+        );
+        let conv_row = load_browser.selected_entry().expect("older save listed");
+        assert!(!conv_row.loadable);
+        assert!(conv_row.migratable);
+        assert_eq!(load_browser.action_label().0, "VERA:ConvertSave");
     }
 }

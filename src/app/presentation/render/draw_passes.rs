@@ -429,9 +429,19 @@ pub(super) fn dispatch_draw_passes(
             let (sc_w, sc_h) = state.match_state.input.camera_3d.fps_pip_crop_size(rw, rh);
             let sc_x = (rw - sc_w) / 2;
             let sc_y = (rh - sc_h) / 2;
-            let pip_clip = [sc_x, sc_y, sc_w, sc_h];
             let pool: &InstanceBufferPool = &state.renderer.instance_pool;
             let pose_cache = state.renderer.vxl_pose_frame_cache.borrow();
+            let zshape_bg = state
+                .match_state
+                .match_presentation
+                .building_zshape
+                .as_ref()
+                .map_or(
+                    state.renderer.batch_renderer.default_zshape_bind_group(),
+                    |z| &z.bind_group,
+                );
+            // Draw the entire corner FPS 2D PiP inside ONE single scissored render pass
+            // instead of splitting into 30-81 packed/edit passes for off-PiP map effects.
             let mut pip_pass = begin_main_pass(encoder, &pip_color_view, &pip_depth_view);
             pip_pass.set_scissor_rect(sc_x, sc_y, sc_w, sc_h);
             draw_tiles_and_smudges(
@@ -450,64 +460,31 @@ pub(super) fn dispatch_draw_passes(
                 "cell_body",
                 data.cell_body_draws,
             );
-            drop(pip_pass);
-            for (phase, runs) in [
-                (
-                    merge_passes::ObjectDrawPhase::StaticTree,
-                    &data.object_layers[2].static_tree_runs,
-                ),
-                (
-                    merge_passes::ObjectDrawPhase::BuildingBase,
-                    &data.object_layers[2].building_base_runs,
-                ),
+            for runs in [
+                &data.object_layers[2].static_tree_runs,
+                &data.object_layers[2].building_base_runs,
             ] {
-                if runs.is_empty() {
-                    continue;
+                if !runs.is_empty() {
+                    merge_passes::draw_pip_object_runs(
+                        &mut pip_pass,
+                        runs,
+                        &state.renderer.batch_renderer,
+                        pool.get_page("object_layer", 2),
+                        &data.object_layers[2],
+                        state.match_state.match_presentation.overlay_atlas.as_ref(),
+                        state.match_state.match_presentation.unit_atlas.as_ref(),
+                        Some(&pose_cache),
+                        state.match_state.match_presentation.sprite_atlas.as_ref(),
+                        state.match_state.match_presentation.palette_set.as_ref(),
+                        zshape_bg,
+                        None,
+                    );
                 }
-                state
-                    .renderer
-                    .terrain_draw_renderer
-                    .note_external_passes(encoder, 1);
-                merge_passes::draw_native_object_pass(
-                    encoder,
-                    phase,
-                    &pip_color_view,
-                    &pip_depth_view,
-                    &mut state.renderer.terrain_draw_renderer,
-                    pip_clip,
-                    &state.renderer.batch_renderer,
-                    pool.get_page("object_layer", 2),
-                    &data.object_layers[2],
-                    state.match_state.match_presentation.overlay_atlas.as_ref(),
-                    state.match_state.match_presentation.unit_atlas.as_ref(),
-                    Some(&pose_cache),
-                    state.match_state.match_presentation.sprite_atlas.as_ref(),
-                    state.match_state.match_presentation.palette_set.as_ref(),
-                    state
-                        .match_state
-                        .match_presentation
-                        .building_zshape
-                        .as_ref()
-                        .map_or(
-                            state.renderer.batch_renderer.default_zshape_bind_group(),
-                            |z| &z.bind_group,
-                        ),
-                    None,
-                    None,
-                );
             }
-            state
-                .renderer
-                .terrain_draw_renderer
-                .note_external_passes(encoder, 1);
             for layer in 0..=4 {
-                merge_passes::draw_native_object_pass(
-                    encoder,
-                    super::merge_passes::ObjectDrawPhase::Display,
-                    &pip_color_view,
-                    &pip_depth_view,
-                    &mut state.renderer.terrain_draw_renderer,
-                    pip_clip,
+                merge_passes::draw_pip_object_runs(
+                    &mut pip_pass,
+                    &data.object_layers[layer].runs,
                     &state.renderer.batch_renderer,
                     pool.get_page("object_layer", layer),
                     &data.object_layers[layer],
@@ -516,15 +493,7 @@ pub(super) fn dispatch_draw_passes(
                     Some(&pose_cache),
                     state.match_state.match_presentation.sprite_atlas.as_ref(),
                     state.match_state.match_presentation.palette_set.as_ref(),
-                    state
-                        .match_state
-                        .match_presentation
-                        .building_zshape
-                        .as_ref()
-                        .map_or(
-                            state.renderer.batch_renderer.default_zshape_bind_group(),
-                            |z| &z.bind_group,
-                        ),
+                    zshape_bg,
                     state
                         .match_state
                         .match_presentation
@@ -537,9 +506,13 @@ pub(super) fn dispatch_draw_passes(
                         .map(|(overlay, buffer)| {
                             (overlay, buffer, Some(state.renderer.bit_font.atlas()))
                         }),
-                    None,
                 );
             }
+            drop(pip_pass);
+            state
+                .renderer
+                .terrain_draw_renderer
+                .note_external_passes(encoder, 1);
             if !data.surface_effects.is_empty() {
                 state
                     .renderer

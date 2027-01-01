@@ -42,6 +42,15 @@ impl McTonemapMode {
         }
     }
 
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Off | Self::Bsl => Self::Reinhard,
+            Self::Aces => Self::Bsl,
+            Self::Uncharted2 => Self::Aces,
+            Self::Reinhard => Self::Uncharted2,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Off => "None",
@@ -234,15 +243,15 @@ impl Default for McCoreVisualControls {
             water_reflect_boost: 1.25,
             water_caustics: 1.00,
             terrain_relief: 0.50,
-            exposure: 1.12,
-            saturation: 1.08,
-            contrast: 1.06,
-            sharpen_strength: 0.30,
-            bloom_strength: 0.20,
-            light_shaft_strength: 0.18,
+            exposure: 0.90,
+            saturation: 1.06,
+            contrast: 1.07,
+            sharpen_strength: 0.28,
+            bloom_strength: 0.06,
+            light_shaft_strength: 0.08,
             fog_density: 0.08,
-            motion_blur_strength: 0.42,
-            dof_strength: 0.32,
+            motion_blur_strength: 0.35,
+            dof_strength: 0.20,
         }
     }
 }
@@ -252,7 +261,7 @@ impl McCoreVisualControls {
         let d = Self::default();
         let f = |v: f32, def: f32| if v.is_finite() { v } else { def };
         self.cloud_density = f(self.cloud_density, d.cloud_density).clamp(0.0, 1.0);
-        self.cloud_height = f(self.cloud_height, d.cloud_height).clamp(0.5, 2.0);
+        self.cloud_height = f(self.cloud_height, d.cloud_height).clamp(0.15, 2.0);
         self.cloud_speed = f(self.cloud_speed, d.cloud_speed).clamp(0.0, 2.5);
         self.star_brightness = f(self.star_brightness, d.star_brightness).clamp(0.0, 2.0);
         self.night_brightness = f(self.night_brightness, d.night_brightness).clamp(0.4, 2.0);
@@ -332,6 +341,105 @@ impl McCoreVisualControls {
     }
 }
 
+/// User-level universal lighting, anti-aliasing & time-cycle settings shared across
+/// BOTH MC Shaderpack mode and Vanilla/SDR mode (low-end GPU friendly), persisted to
+/// `%LOCALAPPDATA%/RedShift-5D/graphics_user.json` so edits survive pack switches and restarts.
+/// Pure presentation layer: zero impact on lockstep simulation.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct UserLightingConfig {
+    /// Shadow darkness (`0.25..=0.95`, default `0.72` — clearer than legacy `0.89`).
+    /// Drives `base_shadow_depth` in MC mode and scales SDR terrain/unit shadow attenuation.
+    pub shadow_strength: f32,
+    /// Hemisphere / ambient fill multiplier (`0.40..=2.00`, default `1.0`).
+    pub ambient_fill: f32,
+    /// Direct sunlight intensity multiplier (`0.40..=2.00`, default `1.0`).
+    pub sun_intensity: f32,
+    /// Decoupled moving cloud-shadow attenuation (`0.00..=0.60`, default `0.22`).
+    pub cloud_shadow_factor: f32,
+    /// Explored Fog-of-War memory brightness (`0.15..=0.45`, default `0.26`).
+    pub fog_of_war_lift: f32,
+    /// Midtone gamma curve (`0.50..=2.00`, default `1.0`; >1 lifts shadows without blowing highlights).
+    pub gamma: f32,
+    /// Shadow map coverage radius scale (`0.50..=2.00`, default `1.0`).
+    pub shadow_distance_scale: f32,
+    /// Contact SSAO intensity multiplier (`0.00..=1.50`, default `1.0`).
+    pub ssao_scale: f32,
+    /// Independent FXAA 3.11 toggle in `mc_post` Pass 4 (CAS sharpening stays independent).
+    pub fxaa_enabled: bool,
+    /// Day-night cycle speed in in-game hours per real second (`0.005..=5.0`, default `0.35`).
+    pub time_cycle_speed: f32,
+    /// Whether day-night auto cycling is enabled.
+    pub auto_time_cycle: bool,
+}
+
+impl Default for UserLightingConfig {
+    fn default() -> Self {
+        Self {
+            shadow_strength: 0.72,
+            ambient_fill: 1.0,
+            sun_intensity: 1.0,
+            cloud_shadow_factor: 0.22,
+            fog_of_war_lift: 0.26,
+            gamma: 1.0,
+            shadow_distance_scale: 1.0,
+            ssao_scale: 1.0,
+            fxaa_enabled: true,
+            time_cycle_speed: 0.35,
+            auto_time_cycle: false,
+        }
+    }
+}
+
+impl UserLightingConfig {
+    pub fn sanitize(&mut self) {
+        let f = |v: f32, d: f32| if v.is_finite() { v } else { d };
+        self.shadow_strength = f(self.shadow_strength, 0.72).clamp(0.25, 0.95);
+        self.ambient_fill = f(self.ambient_fill, 1.0).clamp(0.40, 2.00);
+        self.sun_intensity = f(self.sun_intensity, 1.0).clamp(0.40, 2.00);
+        self.cloud_shadow_factor = f(self.cloud_shadow_factor, 0.22).clamp(0.0, 0.60);
+        self.fog_of_war_lift = f(self.fog_of_war_lift, 0.26).clamp(0.15, 0.45);
+        self.gamma = f(self.gamma, 1.0).clamp(0.50, 2.00);
+        self.shadow_distance_scale = f(self.shadow_distance_scale, 1.0).clamp(0.50, 2.00);
+        self.ssao_scale = f(self.ssao_scale, 1.0).clamp(0.0, 1.50);
+        self.time_cycle_speed = f(self.time_cycle_speed, 0.35).clamp(0.005, 5.0);
+    }
+
+    pub fn config_path() -> Option<PathBuf> {
+        #[cfg(target_os = "windows")]
+        let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        #[cfg(not(target_os = "windows"))]
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+        base.map(|dir| dir.join("RedShift-5D").join("graphics_user.json"))
+    }
+
+    pub fn load_from_disk() -> Self {
+        let Some(path) = Self::config_path() else {
+            return Self::default();
+        };
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        let mut cfg: Self = serde_json::from_str(&raw).unwrap_or_default();
+        cfg.sanitize();
+        cfg
+    }
+
+    pub fn save_to_disk(&self) {
+        let Some(path) = Self::config_path() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let _ = fs::write(&path, json);
+        }
+    }
+}
+
 /// Shared world environment state (persists across shaderpack switches, just like
 /// Minecraft Iris/OptiFine & Blender world lighting rigs).
 #[derive(Debug, Clone, PartialEq)]
@@ -383,13 +491,57 @@ impl McEnvironmentState {
     pub fn sanitize(&mut self) {
         let finite = |v: f32, d: f32| if v.is_finite() { v } else { d };
         self.time_of_day_hours = finite(self.time_of_day_hours, 10.6).rem_euclid(24.0);
-        self.time_cycle_speed = finite(self.time_cycle_speed, 0.35).clamp(0.05, 2.5);
+        self.time_cycle_speed = finite(self.time_cycle_speed, 0.35).clamp(0.005, 5.0);
         self.weather_intensity = finite(self.weather_intensity, 0.72).clamp(0.0, 1.0);
         self.puddle_strength = finite(self.puddle_strength, 0.88).clamp(0.0, 1.0);
         self.aurora_strength = finite(self.aurora_strength, 0.85).clamp(0.0, 1.0);
         self.milkyway_strength = finite(self.milkyway_strength, 0.90).clamp(0.0, 1.0);
         self.terrain_relief = finite(self.terrain_relief, 0.50).clamp(0.0, 1.5);
         self.core.sanitize();
+    }
+
+    /// Logarithmic mapping from `time_cycle_speed` (`0.005..=5.0` game-hours/real-sec) to slider `[0, 1]`.
+    pub fn time_speed_to_norm(speed: f32) -> f32 {
+        ((speed.clamp(0.005, 5.0) / 0.005).max(1.0).log10() / 3.0).clamp(0.0, 1.0)
+    }
+
+    /// Logarithmic mapping from slider `[0, 1]` to `time_cycle_speed` (`0.005..=5.0` game-hours/real-sec).
+    pub fn norm_to_time_speed(norm: f32) -> f32 {
+        (0.005 * 1000.0_f32.powf(norm.clamp(0.0, 1.0))).clamp(0.005, 5.0)
+    }
+
+    /// Human-readable time cycle speed text (never misleadingly formatted as `0.35x`).
+    pub fn format_time_speed(speed: f32) -> String {
+        let s = speed.clamp(0.005, 5.0);
+        if s < 1.0 {
+            let mins = (s * 60.0).round() as i32;
+            if mins >= 1 {
+                format!("1秒={mins}分")
+            } else {
+                let secs = (s * 3600.0).round() as i32;
+                format!("1秒={secs}秒")
+            }
+        } else {
+            format!("1秒={s:.1}时")
+        }
+    }
+
+    /// Full Chinese explanation for hover tooltip showing exact 24h cycle duration.
+    pub fn format_time_speed_comment(speed: f32) -> String {
+        let s = speed.clamp(0.005, 5.0);
+        let day_secs = (24.0 / s).round() as i32;
+        let rate = if s < 1.0 {
+            let mins = (s * 60.0).round() as i32;
+            if mins >= 1 {
+                format!("现实 1 秒 = 游戏 {mins} 分钟")
+            } else {
+                let gsecs = (s * 3600.0).round() as i32;
+                format!("现实 1 秒 = 游戏 {gsecs} 秒")
+            }
+        } else {
+            format!("现实 1 秒 = 游戏 {s:.1} 小时")
+        };
+        format!("{rate} · 当前流速下一昼夜约 {day_secs} 秒（拖动滑条自动开启昼夜流逝）")
     }
 
     pub fn phase(&self) -> McTimePhase {
@@ -563,7 +715,7 @@ pub struct McShaderpackConfig {
     pub ambient_boost: f32,
     /// Raymarched 3D volumetric cloud density (`0.0..=1.0`).
     pub cloud_density: f32,
-    /// Volumetric cloud layer altitude scale (`0.5..=2.0`).
+    /// Volumetric cloud layer altitude scale (`0.15..=2.0`).
     pub cloud_height: f32,
     /// Volumetric cloud wind drift speed multiplier (`0.0..=2.5`).
     pub cloud_speed: f32,
@@ -626,6 +778,8 @@ pub struct McShaderpackConfig {
     pub water_sharpness: f32,
     /// Stylized vs realistic water surface factor (`0.0` realistic .. `1.0` stylized noise/blocks).
     pub water_stylize: f32,
+    /// Optional built-in classic procedural water effect (Gerstner swells + silk ripples + dual-layer caustics + shore foam).
+    pub classic_water: bool,
     /// Cloud geometry blockiness (`0.0` smooth volumetric .. `1.0` 3D blocky/voxel clouds), read from pack GLSL.
     pub cloud_blockiness: f32,
     /// High-altitude cirrus / second cloud layer strength (`0.0..=1.0`), read from pack GLSL.
@@ -736,6 +890,7 @@ impl McShaderpackConfig {
             water_foam: 0.25,
             water_sharpness: 1.0,
             water_stylize: 0.0,
+            classic_water: false,
             cloud_blockiness: 0.0,
             cloud_cirrus: 0.0,
             cloud_thickness: 1.0,
@@ -823,6 +978,7 @@ impl McShaderpackConfig {
             water_foam: 0.20,
             water_sharpness: 1.0,
             water_stylize: 0.0,
+            classic_water: false,
             cloud_blockiness: 0.0,
             cloud_cirrus: 0.0,
             cloud_thickness: 1.0,
@@ -847,6 +1003,34 @@ impl McShaderpackConfig {
     }
 
     /// BSL Shaders v8.2.09 (Capt Tatsu): soft warm daylight, glassy water, clean sky (no default milkyway/aurora/meteors).
+    /// Built-in RedShift DIY shaderpack featuring the restored classic procedural water
+    /// (Gerstner swells + directional cross-chop + silk ripples + dual-layer turquoise caustics + shore foam).
+    /// Works standalone with zero external `.zip` shaderpacks required.
+    pub fn preset_builtin_diy() -> Self {
+        let mut p = Self::preset_bsl();
+        p.id = "builtin_diy_classic".into();
+        p.display_name = "红移内置 · 经典水效 (DIY)".into();
+        p.source = "builtin".into();
+        p.enabled = true;
+        p.classic_water = true;
+        p.has_real_cloud_tex = false;
+        p.has_real_water_tex = false;
+        p.water_tex_is_normal = false;
+        p.has_real_galaxy_tex = false;
+        p.exposure = 0.88;
+        p.contrast = 1.07;
+        p.saturation = 1.06;
+        p.ambient_boost = 0.90;
+        p.bloom_strength = 0.06;
+        p.bloom_threshold = 1.08;
+        p.sun_glow = 0.14;
+        p.light_shaft_strength = 0.08;
+        p.water_foam = 0.55;
+        p.water_caustics = 1.0;
+        p.sanitize();
+        p
+    }
+
     pub fn preset_bsl() -> Self {
         Self {
             id: "bsl".into(),
@@ -908,6 +1092,7 @@ impl McShaderpackConfig {
             water_foam: 0.15,
             water_sharpness: 0.85,
             water_stylize: 0.0,
+            classic_water: false,
             cloud_blockiness: 0.0,
             cloud_cirrus: 0.15,
             cloud_thickness: 1.0,
@@ -993,6 +1178,7 @@ impl McShaderpackConfig {
             water_foam: 1.0,
             water_sharpness: 1.25,
             water_stylize: 0.15,
+            classic_water: false,
             cloud_blockiness: 0.0,
             cloud_cirrus: 0.20,
             cloud_thickness: 1.15,
@@ -1078,6 +1264,7 @@ impl McShaderpackConfig {
             water_foam: 0.20,
             water_sharpness: 1.45,
             water_stylize: 0.0,
+            classic_water: false,
             cloud_blockiness: 0.0,
             cloud_cirrus: 0.85,
             cloud_thickness: 1.25,
@@ -1163,6 +1350,7 @@ impl McShaderpackConfig {
             water_foam: 0.30,
             water_sharpness: 1.15,
             water_stylize: 0.0,
+            classic_water: false,
             cloud_blockiness: 0.0,
             cloud_cirrus: 0.55,
             cloud_thickness: 0.80,
@@ -1248,6 +1436,7 @@ impl McShaderpackConfig {
             water_foam: 0.15,
             water_sharpness: 1.10,
             water_stylize: 0.0,
+            classic_water: false,
             cloud_blockiness: 0.0,
             cloud_cirrus: 0.25,
             cloud_thickness: 1.65,
@@ -1290,7 +1479,7 @@ impl McShaderpackConfig {
         self.sharpen_strength = finite(self.sharpen_strength, 0.28).clamp(0.0, 0.65);
         self.ambient_boost = finite(self.ambient_boost, 1.04).clamp(0.70, 1.35);
         self.cloud_density = finite(self.cloud_density, 0.56).clamp(0.0, 1.0);
-        self.cloud_height = finite(self.cloud_height, 1.0).clamp(0.5, 2.0);
+        self.cloud_height = finite(self.cloud_height, 1.0).clamp(0.15, 2.0);
         self.cloud_speed = finite(self.cloud_speed, 1.0).clamp(0.0, 2.5);
         self.star_brightness = finite(self.star_brightness, 1.0).clamp(0.0, 2.0);
         self.night_brightness = finite(self.night_brightness, 1.0).clamp(0.4, 2.0);
@@ -1393,6 +1582,18 @@ impl McShaderpackConfig {
                 | "BLOOM_INTENSITY"
                 | "BLOOM_AMOUNT"
                 | "BLOOM_CONTRAST"
+                | "BLOOM_THRESHOLD"
+                | "shadowMapResolution"
+                | "SHADOW_RES"
+                | "sunPathRotation"
+                | "TONEMAP"
+                | "TONEMAPPING"
+                | "TONEMAP_OPERATOR"
+                | "VIGNETTE"
+                | "VIGNETTE_STRENGTH"
+                | "VIGNETTE_AMOUNT"
+                | "WATER_CLARITY"
+                | "WATER_OPACITY"
                 | "VL"
                 | "LIGHT_SHAFT"
                 | "LIGHT_SHAFTS"
@@ -1480,7 +1681,7 @@ impl McShaderpackConfig {
     /// pack's actual GLSL source under its active profile/options, and records honest
     /// `parse_warnings` for any subsystem that could not be identified.
     pub fn sync_from_iris(&mut self, ip: &crate::render::iris_pack::IrisPack) {
-        self.sync_from_iris_ex(ip, true);
+        self.sync_from_iris_ex(ip, false);
     }
 
     /// Sync real Iris shaderpack options, active GLSL `#define`/`const` symbols, and source
@@ -2294,6 +2495,18 @@ impl McShaderpackConfig {
         if let Some(v) = parse_f32(&["BLOOM_STRENGTH", "BLOOM_STRENGTH_OVERWORLD", "BLOOM_INTENSITY", "BLOOM_AMOUNT"]) {
             self.bloom_strength = (v * 0.24).clamp(0.0, 0.60);
         }
+        if let Some(v) = parse_f32(&["BLOOM_THRESHOLD"]) {
+            self.bloom_threshold = v.clamp(0.25, 2.5);
+        }
+        if let Some(on) = parse_bool(&["VIGNETTE"]) {
+            self.vignette_strength = if on { self.vignette_strength.max(0.14) } else { 0.0 };
+        }
+        if let Some(v) = parse_f32(&["VIGNETTE_STRENGTH", "VIGNETTE_AMOUNT"]) {
+            self.vignette_strength = v.clamp(0.0, 0.60);
+        }
+        if let Some(v) = parse_f32(&["WATER_CLARITY", "WATER_OPACITY"]) {
+            self.water_clarity = v.clamp(0.3, 2.0);
+        }
         if let Some(on) = parse_bool(&["VL", "LIGHT_SHAFT", "LIGHT_SHAFTS", "VOLUMETRIC_LIGHT", "CREPUSCULAR_RAYS", "BLOOMY_FOG"]) {
             self.light_shafts_enabled = on;
         }
@@ -2312,8 +2525,11 @@ impl McShaderpackConfig {
         if let Some(v) = parse_f32(&["WAVING_SPEED", "WIND_STRENGTH"]) {
             self.foliage_wind = v.clamp(0.0, 2.0);
         }
-        if let Some(v) = parse_f32(&["EXPOSURE", "T_EXPOSURE", "AUTO_EXPOSURE_BIAS"]) {
+        if let Some(v) = parse_f32(&["EXPOSURE", "T_EXPOSURE"]) {
             self.exposure = (if v <= 0.2 { 1.12 } else { v * 1.12 }).clamp(0.55, 2.0);
+        } else if let Some(bias) = parse_f32(&["AUTO_EXPOSURE_BIAS"]) {
+            // AUTO_EXPOSURE_BIAS is an EV offset (`2^bias`), not a raw linear multiplier!
+            self.exposure = (2.0_f32.powf(bias.clamp(-3.0, 3.0)) * 1.12).clamp(0.55, 2.0);
         }
         if let Some(v) = parse_f32(&["SATURATION", "T_SATURATION"]) {
             // Some packs (e.g. Bliss) author SATURATION as a signed offset around 0.0 (`[-1.0 .. +1.0]`),
@@ -2333,14 +2549,14 @@ impl McShaderpackConfig {
             self.sharpen_strength = 0.36;
         }
         if let Some(tm) = get_str("TONEMAP").or_else(|| get_str("TONEMAPPING")).or_else(|| get_str("TONEMAP_OPERATOR")) {
-            let lv = tm.to_ascii_lowercase();
-            if lv.contains("aces") || lv.contains("agx") {
+            let lv = tm.trim().to_ascii_lowercase();
+            if lv.contains("aces") || lv.contains("agx") || lv == "2" {
                 self.tonemap = McTonemapMode::Aces;
-            } else if lv.contains("uncharted") || lv.contains("hejl") {
+            } else if lv.contains("uncharted") || lv.contains("hejl") || lv == "3" {
                 self.tonemap = McTonemapMode::Uncharted2;
-            } else if lv.contains("reinhard") {
+            } else if lv.contains("reinhard") || lv == "0" || lv == "4" {
                 self.tonemap = McTonemapMode::Reinhard;
-            } else if lv.contains("bsl") {
+            } else if lv.contains("bsl") || lv == "1" {
                 self.tonemap = McTonemapMode::Bsl;
             }
         } else if ip.files.values().any(|t| t.contains("BSLTonemap")) {
@@ -2522,6 +2738,7 @@ pub struct McShaderpackStore {
     iris_packs: HashMap<String, crate::render::iris_pack::IrisPack>,
     active_index: usize,
     env: McEnvironmentState,
+    user_lighting: UserLightingConfig,
     roots: Vec<PathBuf>,
     last_poll_secs: f64,
     last_dir_sig: u64,
@@ -2535,17 +2752,45 @@ impl Default for McShaderpackStore {
 
 impl McShaderpackStore {
     pub fn new(roots: Vec<PathBuf>) -> Self {
+        let user_lighting = UserLightingConfig::load_from_disk();
+        let mut env = McEnvironmentState::default();
+        env.time_cycle_speed = user_lighting.time_cycle_speed;
+        env.auto_time_cycle = user_lighting.auto_time_cycle;
+        env.sanitize();
         let mut store = Self {
             packs: builtin_presets(),
             iris_packs: HashMap::new(),
-            active_index: 1, // Default: BSL v8.2.09
-            env: McEnvironmentState::default(),
+            active_index: 0, // Always start with shaders OFF so low-end GPUs never stall on F3/F8
+            env,
+            user_lighting,
             roots,
             last_poll_secs: -10.0,
             last_dir_sig: 0,
         };
         store.reload_external();
         store
+    }
+
+    pub fn user_lighting(&self) -> &UserLightingConfig {
+        &self.user_lighting
+    }
+
+    pub fn user_lighting_mut(&mut self) -> &mut UserLightingConfig {
+        &mut self.user_lighting
+    }
+
+    pub fn save_user_lighting(&mut self) {
+        self.user_lighting.time_cycle_speed = self.env.time_cycle_speed;
+        self.user_lighting.auto_time_cycle = self.env.auto_time_cycle;
+        self.user_lighting.sanitize();
+        self.user_lighting.save_to_disk();
+    }
+
+    pub fn reset_user_lighting(&mut self) {
+        self.user_lighting = UserLightingConfig::default();
+        self.env.time_cycle_speed = self.user_lighting.time_cycle_speed;
+        self.env.auto_time_cycle = self.user_lighting.auto_time_cycle;
+        self.user_lighting.save_to_disk();
     }
 
     pub fn active_iris_pack(&self) -> Option<&crate::render::iris_pack::IrisPack> {
@@ -2635,7 +2880,7 @@ impl McShaderpackStore {
         }
     }
 
-    /// Reset ONLY the currently active shaderpack back to its real GLSL defaults + neutral core defaults
+    /// Reset ONLY the currently active shaderpack back to its real GLSL author defaults
     /// (without touching the other shaderpacks' independent settings!).
     pub fn reset_active(&mut self) {
         let id = self.active().id.clone();
@@ -2645,7 +2890,24 @@ impl McShaderpackStore {
         }
         if let Some(ip) = self.iris_packs.get(&id).cloned() {
             if let Some(p) = self.packs.get_mut(self.active_index) {
-                p.sync_from_iris(&ip);
+                p.sync_from_iris_ex(&ip, false);
+            }
+        } else {
+            let def = McCoreVisualControls::default();
+            def.apply_to_pack(self.active_mut());
+        }
+    }
+
+    /// Explicitly align the active shaderpack to the uniform neutral midpoint baseline
+    /// for apples-to-apples comparison across packs.
+    pub fn reset_active_to_neutral(&mut self) {
+        let id = self.active().id.clone();
+        if id == "off" {
+            return;
+        }
+        if let Some(ip) = self.iris_packs.get(&id).cloned() {
+            if let Some(p) = self.packs.get_mut(self.active_index) {
+                p.sync_from_iris_ex(&ip, true);
             }
         } else {
             let def = McCoreVisualControls::default();
@@ -2733,30 +2995,28 @@ impl McShaderpackStore {
         }
         self.packs = packs;
         self.iris_packs = iris_packs;
-        self.apply_default_core_to_all();
         self.active_index = self
             .packs
             .iter()
             .position(|p| p.id == active_id)
             .unwrap_or_else(|| {
-                // Prefer the first real localized (`zh_CN.lang`) pack if present, else first loaded pack.
+                // Always fall back to "off" (no shaders) so weaker GPUs/iGPUs never stall on F3/F8.
                 self.packs
                     .iter()
-                    .position(|p| {
-                        self.iris_packs
-                            .get(&p.id)
-                            .is_some_and(|ip| ip.has_zh_cn())
-                    })
-                    .unwrap_or(1.min(self.packs.len().saturating_sub(1)))
+                    .position(|p| p.id == "off")
+                    .unwrap_or(0)
             });
         self.last_dir_sig = compute_roots_signature(&self.roots);
     }
 }
 
 fn builtin_presets() -> Vec<McShaderpackConfig> {
-    // Only keep "Off (Vanilla)" as built-in; all shaderpacks must be real `.zip` / folder
-    // packs loaded from `shaderpacks/` (with no fabricated fake presets).
-    vec![McShaderpackConfig::preset_off()]
+    // Keep "Off (Vanilla)" plus our built-in RedShift classic-water DIY pack so players
+    // can pick the restored procedural water directly from the shaderpack dropdown list.
+    vec![
+        McShaderpackConfig::preset_off(),
+        McShaderpackConfig::preset_builtin_diy(),
+    ]
 }
 
 fn compute_roots_signature(roots: &[PathBuf]) -> u64 {
@@ -3380,6 +3640,27 @@ mod tests {
     }
 
     #[test]
+    fn time_cycle_speed_log_scale_and_user_lighting_defaults() {
+        for &spd in &[0.005_f32, 0.05, 0.158, 0.35, 1.0, 5.0] {
+            let norm = McEnvironmentState::time_speed_to_norm(spd);
+            let rt = McEnvironmentState::norm_to_time_speed(norm);
+            assert!(
+                (rt - spd).abs() / spd.max(0.001) < 0.01,
+                "log round-trip mismatch for {spd}: norm={norm}, rt={rt}"
+            );
+        }
+        assert_eq!(McEnvironmentState::format_time_speed(0.35), "1秒=21分");
+        let mut ul = UserLightingConfig::default();
+        assert!((ul.shadow_strength - 0.72).abs() < 1e-4);
+        assert!(ul.fxaa_enabled);
+        ul.shadow_strength = 99.0;
+        ul.gamma = -5.0;
+        ul.sanitize();
+        assert!((ul.shadow_strength - 0.95).abs() < 1e-4);
+        assert!((ul.gamma - 0.50).abs() < 1e-4);
+    }
+
+    #[test]
     fn core_visual_controls_default_equal_and_edit_independently_per_pack() {
         let dir = Path::new(r"F:\Vera20k3DAssets\shaderpacks");
         if !dir.is_dir() {
@@ -3388,32 +3669,38 @@ mod tests {
         let mut store = McShaderpackStore::new(vec![dir.to_path_buf()]);
         assert!(store.packs().len() > 2);
         let def = McCoreVisualControls::default();
-        // 1. Out of the box, EVERY shaderpack starts with identical neutral midpoint core sliders!
-        for idx in 1..store.packs().len() {
-            let p = store.select_index(idx);
-            assert!((p.exposure - def.exposure).abs() < 1e-4, "{} exposure default mismatch", p.display_name);
-            assert!((p.cloud_density - def.cloud_density).abs() < 1e-4, "{} cloud_density default mismatch", p.display_name);
-            assert!((p.terrain_relief - def.terrain_relief).abs() < 1e-4, "{} terrain_relief default mismatch", p.display_name);
-            assert!((p.fog_density - def.fog_density).abs() < 1e-4, "{} fog_density default mismatch", p.display_name);
-            assert!(p.has_real_cloud_tex, "{} should detect real embedded cloud/noise PNG", p.display_name);
-            assert!(p.has_real_water_tex, "{} should detect real embedded water/noise PNG", p.display_name);
-        }
-        // 2. Editing pack 1 modifies ONLY pack 1; pack 2 keeps its untouched default, and returning to pack 1 remembers pack 1's edit!
-        store.select_index(1);
+        // 1. Explicit `reset_active_to_neutral()` aligns a pack to the uniform neutral midpoint baseline!
+        let iris_idx = (1..store.packs().len())
+            .find(|&i| store.iris_pack_for(&store.packs()[i].id).is_some())
+            .expect("at least one real Iris pack");
+        let other_idx = if iris_idx == 1 { 2 } else { 1 };
+        store.select_index(iris_idx);
+        store.reset_active_to_neutral();
+        let p = store.active();
+        assert!((p.exposure - def.exposure).abs() < 1e-4, "{} exposure neutral mismatch", p.display_name);
+        assert!((p.cloud_density - def.cloud_density).abs() < 1e-4, "{} cloud_density neutral mismatch", p.display_name);
+        assert!((p.terrain_relief - def.terrain_relief).abs() < 1e-4, "{} terrain_relief neutral mismatch", p.display_name);
+        assert!((p.fog_density - def.fog_density).abs() < 1e-4, "{} fog_density neutral mismatch", p.display_name);
+        assert!(p.has_real_cloud_tex, "{} should detect real embedded cloud/noise PNG", p.display_name);
+        assert!(p.has_real_water_tex, "{} should detect real embedded water/noise PNG", p.display_name);
+
+        // 2. Editing one pack modifies ONLY that pack; another pack keeps its own untouched values!
+        let other_before = store.select_index(other_idx).clone();
+        store.select_index(iris_idx);
         store.active_mut().exposure = 1.48;
         store.active_mut().cloud_density = 0.82;
         store.active_mut().terrain_relief = 1.15;
-        let p2 = store.select_index(2);
-        assert!((p2.exposure - def.exposure).abs() < 1e-4, "editing pack 1 must NOT alter pack 2");
-        assert!((p2.cloud_density - def.cloud_density).abs() < 1e-4);
-        assert!((p2.terrain_relief - def.terrain_relief).abs() < 1e-4);
-        let p1_again = store.select_index(1);
-        assert!((p1_again.exposure - 1.48).abs() < 1e-4, "switching back must preserve pack 1's own edits");
-        assert!((p1_again.cloud_density - 0.82).abs() < 1e-4);
-        assert!((p1_again.terrain_relief - 1.15).abs() < 1e-4);
+        let other_after = store.select_index(other_idx);
+        assert!((other_after.exposure - other_before.exposure).abs() < 1e-4, "editing pack A must NOT alter pack B");
+        assert!((other_after.cloud_density - other_before.cloud_density).abs() < 1e-4);
+        assert!((other_after.terrain_relief - other_before.terrain_relief).abs() < 1e-4);
+        let p_again = store.select_index(iris_idx);
+        assert!((p_again.exposure - 1.48).abs() < 1e-4, "switching back must preserve pack edits");
+        assert!((p_again.cloud_density - 0.82).abs() < 1e-4);
+        assert!((p_again.terrain_relief - 1.15).abs() < 1e-4);
 
         // 3. Switching a real Iris pack between LOW and ULTRA profiles MUST measurably change GPU settings!
-        store.select_index(1); // BSL_v8.2.09
+        store.select_index(iris_idx);
         if let Some(ip) = store.active_iris_pack_mut() {
             ip.apply_profile("LOW");
         }

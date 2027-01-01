@@ -286,7 +286,7 @@ impl AresSideState {
         self.phase = 2;
     }
 
-    fn initialize_defaults(&mut self, id: &str, array_index: i32, types: &SideRegisteredTypes) {
+    pub(super) fn initialize_defaults(&mut self, id: &str, array_index: i32, types: &SideRegisteredTypes) {
         let nod = id.eq_ignore_ascii_case("Nod");
         let third = id.eq_ignore_ascii_case("ThirdSide");
         let fields = &mut self.fields;

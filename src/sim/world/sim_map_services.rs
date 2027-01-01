@@ -583,6 +583,8 @@ impl Simulation {
             }
         }
 
+        let area_unchanged = bounds == current;
+        let old_path = self.path_grid.clone();
         if let Some(terrain) = self.resolved_terrain.as_mut() {
             terrain.recalc_playfield_attributes(bounds);
         }
@@ -590,9 +592,15 @@ impl Simulation {
         // Rebuild from the retained structure-blocked PathGrid. PathGrid does
         // not cache the outside flag; ZoneGrid does, so a full rebuild covers
         // native connectivity plus every retained hierarchy level without
-        // discarding dynamic building blockers.
+        // discarding dynamic building blockers. Skip redundant full ZoneGrid
+        // rebuilds when bounds did not change and PathGrid is the exact same Arc.
         if let Some(path_grid) = self.path_grid.clone() {
-            self.rebuild_zone_grid_full(path_grid);
+            let path_same = old_path
+                .as_ref()
+                .is_some_and(|old| std::sync::Arc::ptr_eq(old, &path_grid));
+            if !(area_unchanged && path_same) {
+                self.rebuild_zone_grid_full(path_grid);
+            }
         }
 
         // Native calls RefreshRadar after the cell/zone rebuild. The distinct

@@ -358,6 +358,10 @@ impl Simulation {
         rules: &RuleSet,
         terrain_changed_cells: &[(u16, u16)],
     ) {
+        if let Some(buf) = self.bulk_nav_defer.as_mut() {
+            buf.extend_from_slice(terrain_changed_cells);
+            return;
+        }
         let overlay_cells = self
             .overlay_grid
             .as_mut()

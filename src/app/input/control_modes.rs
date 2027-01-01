@@ -689,7 +689,7 @@ pub(crate) fn set_play_mode(state: &mut AppState, mode: PlayMode) -> bool {
             "战役协作模式下按 Alt+1～6 指挥部队。基地由你管理，按 ESC 可开启 AI 托管。"
         }
         PlayMode::Cooperative => "已切换为协作模式 (AI 代理管理 RTS，ESC 可自由开关与调等级)",
-        PlayMode::Observer => "已切换为自动模式 (AI 全面托管，按 V/E 可附身单位实时观战，F5/右键切视角)",
+        PlayMode::Observer => "已切换为自动模式 (AI 全面托管，按 V/E 可附身单位实时观战，F4/右键切视角)",
     };
     crate::app::input::messages::post_selection_navigation_text(state, msg);
     true

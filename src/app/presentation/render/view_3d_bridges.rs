@@ -139,6 +139,10 @@ impl DeckSpan {
         })
     }
 
+    pub(super) fn is_multi_cell(self) -> bool {
+        self.along.1 > self.along.0
+    }
+
     pub(super) fn asset_keys(self) -> (&'static str, Option<&'static str>) {
         if self.deck.wood {
             (
@@ -237,65 +241,111 @@ impl DeckSpan {
     }
 }
 
-pub(super) fn deck_spans(terrain: &ResolvedTerrainGrid, overlays: &OverlayGrid) -> Vec<DeckSpan> {
-    let cells = terrain.iter().filter_map(|cell| {
-        let coord = (cell.rx, cell.ry);
-        let facts = &cell.bridge_facts;
-        let (deck, damaged) = if facts.has_structural_bridge() {
-            let anchor = if facts.raw_flags & BRIDGE_FLAG_ANCHOR_SELF != 0 {
-                coord
-            } else {
-                facts.anchor?.anchor
-            };
-            let owner = terrain.cell(anchor.0, anchor.1)?;
-            let overlay = overlays.cell(anchor.0, anchor.1);
-            let id = overlay.overlay_id?;
-            let along_x = match BridgeDirection::from_overlay_id(id) {
-                BridgeDirection::EastWest => true,
-                BridgeDirection::NorthSouth => false,
-                BridgeDirection::Low => return None,
-            };
-            let (state, _) = cell_render_state(overlay, owner.bridge_flags())?;
-            (
-                Deck {
-                    raised: true,
-                    wood: matches!(id, 237 | 238),
-                    along_x,
-                    level: i16::from(owner.high_bridge_art_base_level() as i8) + 4,
-                },
-                !matches!(state, DamageState::Healthy { .. }),
-            )
-        } else {
-            let overlay = overlays.cell(cell.rx, cell.ry);
-            let id = i32::from(overlay.overlay_id?);
-            let wood = standing(id, Family::Low);
-            if cell.slope_type != 0 || !(wood || standing(id, Family::High)) {
-                return None;
-            }
-            let (state, axis) = cell_render_state(overlay, facts.raw_flags)?;
-            // Ordinary overlay axes are transverse to the deck.
-            (
-                Deck {
-                    raised: false,
-                    wood,
-                    along_x: axis == Axis::NS,
-                    level: i16::from(cell.level as i8),
-                },
-                !matches!(state, DamageState::Healthy { .. }),
-            )
-        };
-        let (along, across) = if deck.along_x {
+#[inline]
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len()
+        && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+fn deck_cell_for(
+    cell: &ResolvedTerrainCell,
+    terrain: &ResolvedTerrainGrid,
+    overlays: &OverlayGrid,
+    names: &std::collections::BTreeMap<u8, String>,
+) -> Option<DeckCell> {
+    let coord = (cell.rx, cell.ry);
+    let facts = &cell.bridge_facts;
+    let (deck, damaged) = if facts.has_structural_bridge() {
+        let anchor = if facts.raw_flags & BRIDGE_FLAG_ANCHOR_SELF != 0 {
             coord
         } else {
-            (coord.1, coord.0)
+            facts.anchor?.anchor
         };
-        Some(DeckCell {
-            deck,
-            along,
-            across,
-            damaged,
-        })
-    });
+        let owner = terrain.cell(anchor.0, anchor.1)?;
+        let overlay = overlays.cell(anchor.0, anchor.1);
+        let id = overlay.overlay_id?;
+        let name = names.get(&id)?;
+        if !crate::render::bridge_atlas::is_high_bridge_body_identity(id, name) {
+            return None;
+        }
+        let along_x = match BridgeDirection::from_overlay_id(id) {
+            BridgeDirection::EastWest => true,
+            BridgeDirection::NorthSouth => false,
+            BridgeDirection::Low => return None,
+        };
+        let (state, _) = cell_render_state(overlay, owner.bridge_flags())?;
+        (
+            Deck {
+                raised: true,
+                wood: starts_with_ignore_ascii_case(name, "BRIDGEB") || matches!(id, 237 | 238),
+                along_x,
+                level: i16::from(owner.high_bridge_art_base_level() as i8) + 4,
+            },
+            !matches!(state, DamageState::Healthy { .. }),
+        )
+    } else {
+        let overlay = overlays.cell(cell.rx, cell.ry);
+        let id_u8 = overlay.overlay_id?;
+        let name = names.get(&id_u8)?;
+        let is_low_bridge_name = (starts_with_ignore_ascii_case(name, "LOBRDG")
+            && !starts_with_ignore_ascii_case(name, "LOBRDGE"))
+            || (starts_with_ignore_ascii_case(name, "LOBRDB")
+                && !starts_with_ignore_ascii_case(name, "LOBRDGB"));
+        if !is_low_bridge_name {
+            return None;
+        }
+        let id = i32::from(id_u8);
+        let wood = standing(id, Family::Low) || starts_with_ignore_ascii_case(name, "LOBRDG");
+        if cell.slope_type != 0 || !(standing(id, Family::Low) || standing(id, Family::High)) {
+            return None;
+        }
+        let (state, axis) = cell_render_state(overlay, facts.raw_flags)?;
+        // Ordinary overlay axes are transverse to the deck.
+        (
+            Deck {
+                raised: false,
+                wood,
+                along_x: axis == Axis::NS,
+                level: i16::from(cell.level as i8),
+            },
+            !matches!(state, DamageState::Healthy { .. }),
+        )
+    };
+    let (along, across) = if deck.along_x {
+        coord
+    } else {
+        (coord.1, coord.0)
+    };
+    Some(DeckCell {
+        deck,
+        along,
+        across,
+        damaged,
+    })
+}
+
+#[allow(dead_code)]
+pub(super) fn deck_spans(
+    terrain: &ResolvedTerrainGrid,
+    overlays: &OverlayGrid,
+    names: &std::collections::BTreeMap<u8, String>,
+) -> Vec<DeckSpan> {
+    let cells = terrain
+        .iter()
+        .filter_map(|cell| deck_cell_for(cell, terrain, overlays, names));
+    merge_spans(cells.collect())
+}
+
+pub(super) fn deck_spans_for_cells(
+    terrain: &ResolvedTerrainGrid,
+    overlays: &OverlayGrid,
+    names: &std::collections::BTreeMap<u8, String>,
+    bridge_cells: &[(u16, u16)],
+) -> Vec<DeckSpan> {
+    let cells = bridge_cells
+        .iter()
+        .filter_map(|&(rx, ry)| terrain.cell(rx, ry))
+        .filter_map(|cell| deck_cell_for(cell, terrain, overlays, names));
     merge_spans(cells.collect())
 }
 
@@ -346,13 +396,14 @@ fn merge_spans(mut cells: Vec<DeckCell>) -> Vec<DeckSpan> {
 }
 
 pub(super) fn is_bridge_overlay(id: u8, name: Option<&str>) -> bool {
+    // Prefer authoritative overlay name when available so mod-shifted indices
+    // (e.g. fences, pallets, decor) are NEVER misclassified as bridges!
+    if let Some(name) = name {
+        return starts_with_ignore_ascii_case(name, "LOBRDG")
+            || starts_with_ignore_ascii_case(name, "LOBRDB")
+            || crate::render::bridge_atlas::is_high_bridge_body_name(name);
+    }
     is_bridge_overlay_index(id)
-        || name.is_some_and(|name| {
-            let upper = name.to_ascii_uppercase();
-            upper.starts_with("LOBRDG")
-                || upper.starts_with("LOBRDB")
-                || crate::render::bridge_atlas::is_high_bridge_body_name(&upper)
-        })
 }
 
 pub(super) fn fallback_billboard(

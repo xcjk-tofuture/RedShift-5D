@@ -308,6 +308,9 @@ fn explosion_fx_scale(upper_name: &str) -> Option<(f32, bool)> {
     {
         return None;
     }
+    if upper_name.eq_ignore_ascii_case("NUKETO") {
+        return Some((1.15, false));
+    }
     if upper_name.contains("NUKE") || upper_name.contains("ATOMB") || upper_name.contains("DEMOB") {
         return Some((5.5, true));
     }
@@ -324,6 +327,8 @@ fn explosion_fx_scale(upper_name: &str) -> Option<(f32, bool)> {
     if upper_name.contains("VEH-HIT") || upper_name.contains("S_CLSN")
         || upper_name.contains("S_BANG") || upper_name.contains("S_BRNL")
         || upper_name.contains("S_TUMU") || upper_name.contains("PIFF")
+        || upper_name.contains("SMOKE") || upper_name.contains("SMKPUFF")
+        || upper_name.contains("HTRKPUFF")
     {
         return Some((0.48, false));
     }
@@ -336,8 +341,10 @@ fn explosion_fx_scale(upper_name: &str) -> Option<(f32, bool)> {
         || upper_name.contains("METEOR")
         || upper_name.contains("RING")
         || upper_name.contains("CHRONO")
+        || upper_name.contains("RAD")
+        || upper_name.contains("FIRE")
     {
-        return Some((1.15, false));
+        return Some((1.05, false));
     }
     None
 }
@@ -788,7 +795,7 @@ fn push_kremlin_post_3d(
     center: Vec3,
     tint_alpha: [f32; 4],
 ) -> bool {
-    let Some((limbs, _, _)) = world.custom_vxl_limbs_at_frame(device, "CAKRMW", 0) else {
+    let Some((limbs, _, _)) = world.custom_vxl_limbs_at_frame_async(device, "CAKRMW", 0) else {
         return false;
     };
     let anchor = Mat4::from_translation(center) * vxl_to_world_basis();
@@ -938,29 +945,37 @@ fn world_voxel_limb_pose(
     local(0) * Mat4::from_translation(-corner) * spin * Mat4::from_translation(corner)
 }
 
+/// Ensure `state.renderer.world_3d_renderer` exists and its GPU shader pipelines
+/// are compiled (using the disk `PipelineCache` when supported).
+pub(crate) fn ensure_world_3d_renderer(state: &mut AppState) {
+    if state.renderer.world_3d_renderer.is_some() {
+        return;
+    }
+    let surface_format = state.renderer.gpu.surface_format;
+    let mut renderer = World3DRenderer::new(
+        &state.renderer.gpu.device,
+        surface_format,
+        &state.renderer.batch_renderer,
+    );
+    renderer.set_custom_assets_root(
+        state
+            .platform
+            .game_config
+            .as_ref()
+            .and_then(|cfg| cfg.paths.assets_3d_dir.clone()),
+    );
+    state.renderer.world_3d_renderer = Some(renderer);
+}
+
 /// Pre-initialize the 3D renderer, compile WGSL pipelines, build the 3D terrain
 /// heightmap mesh, load calibration data, and warm initial map 3D VXL meshes
 /// during match entry so toggling into 3D/FPS mode never stalls mid-game.
 pub(crate) fn prewarm_3d_scene_for_match(state: &mut AppState) {
     let t0 = std::time::Instant::now();
-    let surface_format = state.renderer.gpu.surface_format;
-    if state.renderer.world_3d_renderer.is_none() {
-        let mut renderer = World3DRenderer::new(
-            &state.renderer.gpu.device,
-            surface_format,
-            &state.renderer.batch_renderer,
-        );
-        renderer.set_custom_assets_root(
-            state
-                .platform
-                .game_config
-                .as_ref()
-                .and_then(|cfg| cfg.paths.assets_3d_dir.clone()),
-        );
-        state.renderer.world_3d_renderer = Some(renderer);
-    }
+    ensure_world_3d_renderer(state);
     if let Some(world_3d) = state.renderer.world_3d_renderer.as_mut() {
         world_3d.begin_3d_frame();
+        world_3d.drain_overview_poses(&state.renderer.gpu.device);
     }
     let Some(world_3d) = state.renderer.world_3d_renderer.as_mut() else {
         return;
@@ -1107,6 +1122,29 @@ pub(crate) fn prewarm_3d_scene_for_match(state: &mut AppState) {
                 }
             }
         }
+        // Pre-warm the heavy 3D parachute canopy GLB during the loading screen so
+        // the first mid-match AI paradrop never causes a ~150 ms main-thread stall.
+        if !world_3d.prewarm_vram_budget_reached()
+            && world_3d
+                .custom_glb_max_y(device, queue, batch_renderer, "PARACH")
+                .is_some()
+        {
+            warmed_meshes += 1;
+        }
+        // Asynchronously background-stream core faction building VXLs after match load
+        // (0 ms added to load screen, 0 ms main-thread stall when AIs start constructing bases).
+        if !world_3d.prewarm_vram_budget_reached() {
+            const CORE_FACTION_BUILDINGS: &[&str] = &[
+                "GACNST", "GAPOWR", "GAREFN", "GAPILE", "GAWEAP", "AMRADR", "GATECH",
+                "GAPILL", "NASAM", "GAWALL",
+                "NACNST", "NAPOWR", "NAREFN", "NAHAND", "NAWEAP", "NARADR", "NATECH",
+                "NATBNK", "NAWALL",
+                "YACNST", "YAPOWR", "YAREFN", "YABRCK", "YAWEAP", "YATECH", "YAGGUN",
+            ];
+            for id in CORE_FACTION_BUILDINGS {
+                world_3d.request_static_vxl_async(id);
+            }
+        }
     }
     world_3d.begin_3d_frame();
     let static_vxl_mb = world_3d.static_vxl_vram_bytes() as f64 / (1024.0 * 1024.0);
@@ -1164,6 +1202,7 @@ pub(super) fn render_3d_tactical_pass(
     }
     if let Some(world_3d) = state.renderer.world_3d_renderer.as_mut() {
         world_3d.begin_3d_frame();
+        world_3d.drain_overview_poses(&state.renderer.gpu.device);
     }
 
     let armed_building_upper = state
@@ -1747,6 +1786,7 @@ fn classify_surface_impact(
         .is_some_and(|c| c.has_bridge_deck && c.high_bridge_deck_level().is_none());
     let lighting_grid = state.match_state.match_presentation.lighting.grid();
 
+    let t_3d_start = Instant::now();
     if let (Some(grid), Some(tile_atlas)) = (
         state.match_state.match_presentation.terrain_grid.as_ref(),
         state.match_state.match_presentation.tile_atlas.as_ref(),
@@ -1759,6 +1799,7 @@ fn classify_surface_impact(
             tile_atlas,
         );
     }
+    let t_after_terrain = Instant::now();
 
     // Sync unit-model First-Person camera parameters BEFORE computing `cam_state.matrices(...)` so zero-jitter 1P alignment holds on frame 0.
     if state.match_state.input.camera_3d.fps_use_model_fp
@@ -1924,6 +1965,7 @@ fn classify_surface_impact(
         "LUNAR" => 4.0,
         _ => 0.0,
     };
+    let t_before_fog = Instant::now();
     let fog_info = world_3d.ensure_fog_texture(
         &state.renderer.gpu.device,
         &state.renderer.gpu.queue,
@@ -1935,6 +1977,7 @@ fn classify_surface_impact(
         fog_of_war,
         theater,
     );
+    let t_after_fog = Instant::now();
 
     let render_style = state.persistence.options_profile.render_style_3d;
     let (sun_dir, style_params, style_id) = match render_style {
@@ -1964,33 +2007,60 @@ fn classify_surface_impact(
         }
     };
     world_3d.advance_mc_env(now_secs);
+    let sim_storm_raging = sim_pres
+        .is_some_and(|rt| crate::sim::superweapon::lightning_storm::raging(&rt.simulation));
+    let storm_sky_t = world_3d.step_storm_sky(sim_storm_raging, now_secs);
+    let user_light = world_3d.user_lighting().clone();
     let mc_pack = world_3d.active_mc_shaderpack();
     let mc_env_state = world_3d.mc_env();
     let cel = mc_env_state.compute_celestial(mc_pack);
-    let sun_dir = if mc_pack.enabled {
+    let mut sun_dir = if mc_pack.enabled {
         cel.light_dir
     } else {
         mc_pack.apply_sun_rotation(sun_dir)
     };
+    sun_dir[3] = user_light.sun_intensity * (1.0 - storm_sky_t * 0.55);
+    let style_params = [
+        (style_params[0] * user_light.ambient_fill).clamp(0.25, 1.60),
+        (style_params[1] * user_light.sun_intensity).clamp(0.04, 0.60),
+        (style_params[2] * user_light.ambient_fill).clamp(0.18, 1.35),
+        (style_params[3] * user_light.sun_intensity).clamp(0.10, 1.35),
+    ];
     let ambient = sim_pres.map_or(1.0, |rt| {
         (rt.simulation.session().lighting().current_ambient() as f32 / 100.0).clamp(0.0, 1.5)
     });
     let ambient = if mc_pack.enabled {
-        cel.sky_ambient
+        cel.sky_ambient * (1.0 - storm_sky_t * 0.35)
     } else {
         ambient
     };
     let mut focus = Vec3::new(cam_state.target_cell[0], target_level * ELEVATION_TO_WORLD, cam_state.target_cell[1]);
-    let radius = if cam_state.fps_active || cam_state.fps_unit_id.is_some() {
+    let radius = (if cam_state.fps_active || cam_state.fps_unit_id.is_some() {
         focus += cam_state.flat_forward() * 9.0;
         22.0
     } else {
         (cam_state.distance * aspect.max(1.0) * 0.65).clamp(18.0, 64.0)
-    };
+    } * user_light.shadow_distance_scale.clamp(0.5, 2.0))
+        .clamp(12.0, 110.0);
     let shadow_focus = (focus, radius);
     let mc_enabled_f = if mc_pack.enabled { 1.0 } else { 0.0 };
-    let weather_kind = mc_env_state.weather;
-    let weather_intensity = mc_env_state.weather_intensity;
+    // Active Lightning Storm superweapon drives full-sky overcast clouds in BOTH MC-shader and
+    // vanilla SDR 3D modes, then clears smoothly once the storm ends.
+    let weather_kind = if storm_sky_t > 0.01 {
+        crate::render::mc_shaderpack::McWeatherKind::Storm
+    } else {
+        mc_env_state.weather
+    };
+    let weather_intensity = if storm_sky_t > 0.01 {
+        mc_env_state.weather_intensity.max(storm_sky_t * 0.96)
+    } else {
+        mc_env_state.weather_intensity
+    };
+    let cloud_density = if storm_sky_t > 0.01 {
+        mc_pack.cloud_density.max(storm_sky_t * 0.92)
+    } else {
+        mc_pack.cloud_density
+    };
     let wetness = if mc_pack.enabled
         && matches!(
             weather_kind,
@@ -2002,7 +2072,7 @@ fn classify_surface_impact(
     } else {
         0.0
     };
-    let lightning_flash = if mc_pack.enabled
+    let lightning_flash = if (mc_pack.enabled || storm_sky_t > 0.05)
         && weather_kind == crate::render::mc_shaderpack::McWeatherKind::Storm
         && weather_intensity > 0.1
     {
@@ -2015,7 +2085,7 @@ fn classify_surface_impact(
         0.0
     };
     let mc_env = [
-        mc_pack.cloud_density,
+        cloud_density,
         mc_pack.water_reflect_boost,
         mc_pack.foliage_wind,
         weather_kind.as_f32(),
@@ -2039,15 +2109,15 @@ fn classify_surface_impact(
         cel.sun_elevation,
     ];
     let mc_light_col = [
-        cel.key_light_rgb[0],
-        cel.key_light_rgb[1],
+        cel.key_light_rgb[0] * (1.0 - storm_sky_t * 0.25),
+        cel.key_light_rgb[1] * (1.0 - storm_sky_t * 0.18),
         cel.key_light_rgb[2],
-        cel.key_light_strength,
+        cel.key_light_strength * (1.0 - storm_sky_t * 0.65),
     ];
     let mc_fog = [
         mc_pack.fog_density,
-        if mc_pack.cloud_shadows {
-            mc_pack.cloud_shadow_strength.clamp(0.15, 1.0) * 0.65
+        if mc_pack.cloud_density > 0.05 {
+            user_light.cloud_shadow_factor.clamp(0.0, 0.60)
         } else {
             0.0
         },
@@ -2079,8 +2149,8 @@ fn classify_surface_impact(
     let mut cam_uniform = Camera3DUniform {
         view_proj: view_proj.to_cols_array_2d(),
         inv_view_proj: view_proj.inverse().to_cols_array_2d(),
-        camera_right: [cam_right.x, cam_right.y, cam_right.z, 0.0],
-        camera_up: [cam_up.x, cam_up.y, cam_up.z, 0.0],
+        camera_right: [cam_right.x, cam_right.y, cam_right.z, user_light.shadow_strength],
+        camera_up: [cam_up.x, cam_up.y, cam_up.z, user_light.ambient_fill],
         sun_dir,
         params: style_params,
         fog_info,
@@ -2108,7 +2178,7 @@ fn classify_surface_impact(
     };
     cam_uniform.apply_pack_optics(&mc_pack);
     world_3d.set_first_person_lens(cam_state.fps_active && !cam_state.fps_third_person);
-    cam_uniform.water.eye = _eye.extend(1.0).to_array();
+    cam_uniform.water.eye = _eye.extend(user_light.fog_of_war_lift).to_array();
 
     // Gather 3D VXL+HVA unit instances, textured GLB overrides, SHP parent anchors, health bars & 3D VFX
     let (_dt, emit_smoke_tick) = world_3d.vfx.begin_frame(now_secs, live_terrain);
@@ -2759,6 +2829,24 @@ fn classify_surface_impact(
                 });
                 continue;
             }
+            // Early 3D frustum + sun-shadow culling: skip matrix/VXL/GLB/anchor assembly for
+            // entities far outside both the camera frustum and the sun shadow circle.
+            let cull_r = f32::from(fw.max(fh).max(2)) * 0.75 + 6.5;
+            let sdx = entity_cx - shadow_focus.0.x;
+            let sdz = entity_cz - shadow_focus.0.z;
+            let srad = shadow_focus.1 + cull_r;
+            let near_shadow = sdx * sdx + sdz * sdz <= srad * srad;
+            if !is_fps_self_view
+                && Some(entity.stable_id()) != fps_unit_id
+                && !near_shadow
+                && !in_view(Vec3::new(entity_cx, entity_world_y + 0.6, entity_cz), cull_r)
+            {
+                replaced_entity_ids.insert(entity.stable_id());
+                if !is_allied && !is_passive && fog_visible {
+                    cur_live_enemies.insert(entity.stable_id());
+                }
+                continue;
+            }
 
             let raw_upper_kind = raw_type.to_ascii_uppercase();
             let is_dog_inf = cat == EntityCategory::Infantry
@@ -2838,6 +2926,7 @@ fn classify_surface_impact(
                     if (stamped || entity.place.moving_now || entity.place.moving == Some(true))
                         && (binary_frame.wrapping_add(entity.stable_id() as u32)) % 8 == 0
                         && dist_sq < 38.0 * 38.0
+                        && in_view(unit_pos, 2.5)
                     {
                         let rear = unit_pos - fwd * 0.32;
                         let dust_col = if (theater - 1.0).abs() < 0.2 {
@@ -2896,8 +2985,10 @@ fn classify_surface_impact(
             };
             let motion_tick = ((now_secs * 30.0) as u32)
                 .wrapping_add((entity.stable_id() as u32).wrapping_mul(7));
-            let death_pose = if dying_pose {
-                world_3d.infantry_pose_frame(raw_type, doing, stage, span(doing), stage.max(0) as u32, motion_tick)
+            let death_pose = if dying_pose
+                && in_view(Vec3::new(entity_cx, entity_world_y + 0.5, entity_cz), 1.5)
+            {
+                world_3d.infantry_pose_frame_async(raw_type, doing, stage, span(doing), stage.max(0) as u32, motion_tick)
             } else {
                 None
             };
@@ -2943,7 +3034,7 @@ fn classify_surface_impact(
                 };
                 let national_flag = if cat == EntityCategory::Structure {
                     national_flag_mesh(&upper_id).filter(|_| {
-                        world_3d.custom_vxl_limbs_at_frame(device, NATIONAL_FLAG_POLE, 0).is_some()
+                        world_3d.custom_vxl_limbs_at_frame_async(device, NATIONAL_FLAG_POLE, 0).is_some()
                     })
                 } else {
                     None
@@ -3099,7 +3190,7 @@ fn classify_surface_impact(
                         entity.unit_firing_counter.get(),
                         if animate_pose { (now_secs * 6.0) as u32 + (entity.stable_id() % 12) as u32 } else { 0 },
                     )
-                    && world_3d.custom_vxl_limbs_at_frame(device, &pose, 0).is_some()
+                    && world_3d.custom_vxl_limbs_at_frame_async(device, &pose, 0).is_some()
                 {
                     upper_id = pose;
                 }
@@ -3153,8 +3244,16 @@ fn classify_surface_impact(
                     } else {
                         (0, 0)
                     };
-                    if let Some((key, sample)) = world_3d.infantry_pose_frame(
-                        lookup_id, selected, progress, length,
+                    let (pose_doing, pose_progress, pose_length) = if !animate_pose {
+                        // Offscreen infantry keep their already-prewarmed IDLE/000 anchor for
+                        // shadows and never trigger synchronous disk loads for offscreen combat,
+                        // gait, paradrop, or death pose clips.
+                        (0, 0, 0)
+                    } else {
+                        (selected, progress, length)
+                    };
+                    if let Some((key, sample)) = world_3d.infantry_pose_frame_async(
+                        lookup_id, pose_doing, pose_progress, pose_length,
                         if !animate_pose || (cam_state.arm_fire_pose && is_fps_self_ctrl && selected != doing) {
                             0
                         } else if pilot_stride {
@@ -3272,7 +3371,7 @@ fn classify_surface_impact(
                                 .custom_split_building_parts(device, &upper_id, anim_frame)
                                 .is_none())
                         && world_3d
-                            .custom_vxl_limbs_at_frame(device, &upper_id, anim_frame)
+                            .custom_vxl_limbs_at_frame_async(device, &upper_id, anim_frame)
                             .is_none()
                     {
                         upper_id = img_upper;
@@ -3633,12 +3732,12 @@ fn classify_surface_impact(
                     if let Some(idle_key) = idle_variant
                         && !sw_pre_charged
                         && let Some((l, h, c)) =
-                            world_3d.custom_vxl_limbs_at_frame(device, idle_key, pose_frame)
+                            world_3d.custom_vxl_limbs_at_frame_async(device, idle_key, pose_frame)
                     {
                         Some((idle_key, l, h, c))
                     } else {
                         world_3d
-                            .custom_vxl_limbs_at_frame(device, &upper_id, pose_frame)
+                            .custom_vxl_limbs_at_frame_async(device, &upper_id, pose_frame)
                             .map(|(l, h, c)| (upper_id.as_str(), l, h, c))
                     }
                 } {
@@ -4378,7 +4477,7 @@ fn classify_surface_impact(
                             !entity.in_construction_bstate(),
                         )
                         && let Some((pieces, _, _)) =
-                            world_3d.custom_vxl_limbs_at_frame(device, &facade, 0)
+                            world_3d.custom_vxl_limbs_at_frame_async(device, &facade, 0)
                     {
                         for (idx, part) in pieces.into_iter().enumerate() {
                             voxel_draws.push((
@@ -4623,7 +4722,7 @@ fn classify_surface_impact(
                         && !nuke_suppress_static_rocket
                         && (sw_open_frac > 0.05 || nuke_open_frame > 0)
                         && let Some((r_limbs, _, _)) =
-                            world_3d.custom_vxl_limbs_at_frame(device, "NAMISL_ROCKET", 0)
+                            world_3d.custom_vxl_limbs_at_frame_async(device, "NAMISL_ROCKET", 0)
                     {
                         let r_xf = if nuke_open_frame > 0 {
                             let dz_vxl = 8.0 + (nuke_open_frame as f32 * 4.5).clamp(0.0, 56.0);
@@ -4830,7 +4929,7 @@ fn classify_surface_impact(
                 let vxl_tree_key = vxl_candidates
                     .into_iter()
                     .filter(|k| !k.is_empty())
-                    .find(|k| world_3d.custom_vxl_limbs_at_frame(device, k, 0).is_some())
+                    .find(|k| world_3d.custom_vxl_limbs_at_frame_async(device, k, 0).is_some())
                     .map(str::to_string);
                 let glb_tree_key = if vxl_tree_key.is_some() {
                     None
@@ -4855,7 +4954,7 @@ fn classify_surface_impact(
                     let tree_alpha = if is_friendly_view { 0.72 } else { 1.0 };
                     if let Some(tkey) = vxl_tree_key {
                         if let Some((limbs, model_h, _)) =
-                            world_3d.custom_vxl_limbs_at_frame(device, &tkey, 0)
+                            world_3d.custom_vxl_limbs_at_frame_async(device, &tkey, 0)
                         {
                             entity_max_y = entity_max_y.max(entity_world_y + model_h);
                             let anchor = Mat4::from_translation(Vec3::new(
@@ -5861,6 +5960,7 @@ fn classify_surface_impact(
 
             // Attach 3D voxel parachute canopy + harness (`assets_3d/PARACH.glb`) to descending troops/units
             if is_parachuted_air
+                && in_view(Vec3::new(entity_cx, entity_world_y + 1.2, entity_cz), 3.0)
                 && let Some(para_h) =
                     world_3d.custom_glb_max_y(device, queue, batch_renderer, "PARACH")
             {
@@ -6119,7 +6219,7 @@ fn classify_surface_impact(
                         crate::render::world_3d_fx::push_occupied_marker(
                             &mut fx_solid_verts, gmin, gmax, ground_y_center, house_rgb, now_secs as f32,
                         );
-                    } else {
+                    } else if selected {
                         push_transport_cargo_3d(
                             &mut fx_solid_verts, &mut fx_add_verts, gmin, gmax, ground_y_center,
                             house_rgb, occ_cur,
@@ -6182,7 +6282,7 @@ fn classify_surface_impact(
                 let id = interner.resolve(obj.type_ref()).to_ascii_uppercase();
                 let snow = is_snow_theater.then(|| format!("{id}_SNO"));
                 for name in [snow.as_deref(), Some(id.as_str())].into_iter().flatten() {
-                    if let Some((limbs, _, _)) = world_3d.custom_vxl_limbs_at_frame(device, name, frame_idx) {
+                    if let Some((limbs, _, _)) = world_3d.custom_vxl_limbs_at_frame_async(device, name, frame_idx) {
                         let basis = crate::render::world_3d::tree_basis(name);
                         let mesh = VoxelMeshKey::new(name, 0, 0, 0);
                         return Some(TerrainModel::Voxels(limbs.into_iter().enumerate()
@@ -6300,6 +6400,10 @@ fn classify_surface_impact(
                     pos.ry() as f32 + pos.sub_y().to_num::<f32>() / 256.0
                 };
                 let ground_y = sample_terrain_world_y(live_terrain, sx, sz);
+                let dmg_pos = Vec3::new(sx, ground_y + 0.5, sz);
+                if !in_view(dmg_pos, 4.5) || _eye.distance_squared(dmg_pos) > 68.0 * 68.0 {
+                    continue;
+                }
                 if cat == EntityCategory::Structure {
                     let (b_center, b_half_ext, roof_h) = if let Some(&([bx, by, bz], [bfw, bfh], bh)) =
                         building_visual_info.get(&entity.stable_id())
@@ -6356,8 +6460,11 @@ fn classify_surface_impact(
 
         // 2. Track newly spawned explosion / impact anims -> 3D fireballs, shockwave rings & debris
         //    plus continuous 3D Lightning Storm clouds & bolts aloft.
+        //    Iterate `sim.all_anims()` (runtime + presentation/local anims) so picture-only combat
+        //    explosions like `NUKEANIM`, `TWLT*`, `EXPL*`, `H2O_EXP*`, `PIFF*`, `S_CLSN*` are never
+        //    missed by 3D VFX replacement or leaked as 2D SHP billboards.
         let mut live_anim_ids = HashSet::new();
-        for (&anim_id, anim) in sim.anims() {
+        for (&anim_id, anim) in sim.all_anims() {
             live_anim_ids.insert(anim_id);
             let coord = frame
                 .anim_coord(anim_id)
@@ -6383,21 +6490,23 @@ fn classify_surface_impact(
                 hidden_3d_effect_ids.insert(anim_id);
                 let wpos = anim_coord_to_world(coord);
                 if pos_fog_visible(wpos) && !world_3d.vfx.has_seen_anim(anim_id) {
-                    let splash_p = if type_name.ends_with('3') || type_name == "WATREXPL" {
-                        1.35
-                    } else if type_name.ends_with('2') {
-                        1.00
-                    } else {
-                        0.78
-                    };
                     world_3d.vfx.mark_anim_seen(anim_id);
-                    let surf_y = sample_terrain_world_y(live_terrain, wpos.x, wpos.z);
-                    world_3d.vfx.spawn_surface_impact_vfx(
-                        Vec3::new(wpos.x, surf_y, wpos.z),
-                        crate::render::world_3d_fx::SurfaceImpactKind::Water,
-                        splash_p,
-                        live_terrain,
-                    );
+                    if in_view(wpos, 5.5) && _eye.distance_squared(wpos) <= 78.0 * 78.0 {
+                        let splash_p = if type_name.ends_with('3') || type_name == "WATREXPL" {
+                            1.35
+                        } else if type_name.ends_with('2') {
+                            1.00
+                        } else {
+                            0.78
+                        };
+                        let surf_y = sample_terrain_world_y(live_terrain, wpos.x, wpos.z);
+                        world_3d.vfx.spawn_surface_impact_vfx(
+                            Vec3::new(wpos.x, surf_y, wpos.z),
+                            crate::render::world_3d_fx::SurfaceImpactKind::Water,
+                            splash_p,
+                            live_terrain,
+                        );
+                    }
                 }
                 continue;
             }
@@ -6427,8 +6536,13 @@ fn classify_surface_impact(
                 let pos = anim_coord_to_world(coord);
                 if opacity <= 0.0 || !pos_fog_visible(pos) || anim.hidden_for(viewer_id)
                     || anim.draw_runtime().special_hidden || anim.runtime().inactive
+                    || !in_view(pos, 2.5)
                 {
                     hidden_3d_effect_ids.insert(anim_id);
+                    continue;
+                }
+                if !world_3d.is_custom_vxl_resident(&key) {
+                    world_3d.request_overview_pose_async(&key);
                     continue;
                 }
                 if let Some((limbs, _, _)) = world_3d.custom_vxl_limbs_at_frame(device, &key, 0) {
@@ -6478,10 +6592,16 @@ fn classify_surface_impact(
                 continue;
             }
             if let Some((building_id, fire_slot)) = anim.damage_fire_slot() {
-                if replaced_entity_ids.contains(&building_id)
-                    && !replaced_structure_ids.contains(&building_id)
-                {
+                if replaced_entity_ids.contains(&building_id) {
                     hidden_3d_effect_ids.insert(anim_id);
+                    // Replaced buildings already render 3D damage fire & smoke; keep only flickering firelight.
+                    let wpos = anim_coord_to_world(coord);
+                    if pos_fog_visible(wpos) {
+                        let gy = sample_terrain_world_y(live_terrain, wpos.x, wpos.z);
+                        let flicker = 0.76 + 0.24 * (now_secs as f32 * 12.0 + (anim_id % 97) as f32).sin();
+                        let lp = Vec3::new(wpos.x, wpos.y.max(gy + 0.45), wpos.z);
+                        cam_uniform.combat.add(shadow_focus.0, lp, lp, [1.0, 0.46, 0.12], 4.8, 0.64 * flicker);
+                    }
                     continue;
                 }
                 damage_fire_ids.insert(anim_id);
@@ -6538,7 +6658,41 @@ fn classify_surface_impact(
             let attached_owner = anim
                 .owner_entity()
                 .or_else(|| anim.building_slot().map(|(owner, _)| owner));
-            if let Some(owner_id) = attached_owner {
+            let is_replaced_attached_vfx = type_name.contains("NUKEANIM")
+                || type_name.contains("NUKEBALL")
+                || type_name.contains("ATOMB")
+                || type_name.contains("MININUKE")
+                || type_name.contains("V3EXP")
+                || type_name.contains("DEMTEXP")
+                || type_name.contains("DEMOB")
+                || type_name.contains("APOCEXP")
+                || type_name.contains("VTEXPLOD")
+                || type_name.contains("SMKPUFF")
+                || type_name.contains("HTRKPUFF")
+                || type_name.contains("TSTIMPCT")
+                || type_name.contains("IRONFX")
+                || type_name.contains("CDGAS")
+                || type_name.contains("TXGASG")
+                || type_name.contains("VIRUSCLOUD")
+                || type_name.contains("LGRYSMK")
+                || type_name.contains("YURICNTL")
+                || type_name.contains("PIFF")
+                || type_name.contains("S_CLSN")
+                || type_name.contains("VEH-HIT")
+                || type_name.contains("S_BANG")
+                || type_name.contains("S_BRNL")
+                || type_name.contains("S_TUMU")
+                || type_name.contains("EXPL")
+                || type_name.contains("TWLT")
+                || type_name.contains("NAPALM")
+                || type_name.contains("FLAK")
+                || type_name.contains("ARTY")
+                || type_name.contains("XGRY")
+                || type_name.contains("KTSTL")
+                || explosion_fx_scale(&type_name).is_some();
+            if let Some(owner_id) = attached_owner
+                && !is_replaced_attached_vfx
+            {
                 if is_building_slot && replaced_structure_ids.contains(&owner_id) {
                     hidden_3d_effect_ids.insert(anim_id);
                     let (sx, sy) = crate::util::lepton::absolute_leptons_to_screen(
@@ -6618,7 +6772,67 @@ fn classify_surface_impact(
                 }
             }
             let wpos = anim_coord_to_world(coord);
-            if !pos_fog_visible(wpos) && !(is_storm_cloud || is_storm_bolt) {
+            // Map every retail animation we have a faithful 3D replacement for,
+            // HIDE its redundant 2D SHP billboard (`hidden_3d_effect_ids.insert(anim_id)`),
+            // and spawn the single matching 3D volumetric effect (NO 2D+3D double-stacking!).
+            let mapped_vfx: Option<(crate::render::world_3d_fx::WarheadVfxKind, crate::render::world_3d_fx::WarheadBlastProfile, bool)> = {
+                use crate::render::world_3d_fx::{WarheadBlastProfile, WarheadVfxKind};
+                if type_name.contains("NUKEBALL") {
+                    // Retail artmd.ini: NUKEBALL is Report=NukeIntro (buildup flash BEFORE detonation — NO mushroom yet!)
+                    Some((WarheadVfxKind::NukeIntroFlash, WarheadBlastProfile::from_warhead(400, 3.0), true))
+                } else if type_name.contains("NUKEANIM") || type_name.contains("ATOMB") {
+                    Some((WarheadVfxKind::NukeMushroom, WarheadBlastProfile::from_warhead(600, 6.0), true))
+                } else if type_name.contains("MININUKE") || type_name.contains("V3EXP") {
+                    Some((WarheadVfxKind::MiniMushroom, WarheadBlastProfile::from_warhead(200, 2.4), true))
+                } else if type_name.contains("DEMTEXP") || type_name.contains("DEMOB") {
+                    Some((WarheadVfxKind::DemoTruckBlast, WarheadBlastProfile::from_warhead(300, 3.0), true))
+                } else if type_name.contains("APOCEXP") {
+                    Some((WarheadVfxKind::ApocHit, WarheadBlastProfile::from_warhead(130, 0.9), false))
+                } else if type_name.contains("VTEXPLOD") {
+                    Some((WarheadVfxKind::EliteCannonBlast, WarheadBlastProfile::from_warhead(120, 1.0), false))
+                } else if type_name.contains("SMKPUFF") || type_name.contains("HTRKPUFF") || type_name.contains("FLAK") {
+                    Some((WarheadVfxKind::FlakBurst, WarheadBlastProfile::from_warhead(60, 1.0), false))
+                } else if type_name.contains("TSTIMPCT") {
+                    Some((WarheadVfxKind::TeslaImpact, WarheadBlastProfile::from_warhead(100, 0.6), false))
+                } else if type_name.contains("IRONFX") {
+                    Some((WarheadVfxKind::IronCurtainPulse, WarheadBlastProfile::from_warhead(120, 1.5), false))
+                } else if type_name.contains("CDGAS") {
+                    Some((WarheadVfxKind::ChaosGas, WarheadBlastProfile::from_warhead(80, 1.5), false))
+                } else if type_name.contains("TXGASG") || type_name.contains("VIRUSCLOUD") || type_name.contains("LGRYSMK") {
+                    Some((WarheadVfxKind::VirusGasCloud, WarheadBlastProfile::from_warhead(100, 1.4), false))
+                } else if type_name.contains("YURICNTL") {
+                    Some((WarheadVfxKind::MindControlRing, WarheadBlastProfile::from_warhead(80, 1.2), false))
+                } else if type_name.contains("PIFF") {
+                    Some((WarheadVfxKind::SmallArmsHit, WarheadBlastProfile::from_warhead(35, 0.4), false))
+                } else if type_name.contains("S_CLSN") || type_name.contains("VEH-HIT") {
+                    Some((WarheadVfxKind::TankHit, WarheadBlastProfile::from_warhead(120, 0.8), false))
+                } else if type_name.contains("TWLT100") || type_name.contains("TWLT070") || type_name.contains("EXPLOLRG") || type_name.contains("KTSTL") || type_name.contains("ARTY") {
+                    Some((WarheadVfxKind::GroundExplosion, WarheadBlastProfile::from_warhead(220, 2.0), true))
+                } else if type_name.contains("EXPLOMED") || type_name.contains("EXPLOSML") || type_name.contains("TWLT") || type_name.contains("S_BANG") || type_name.contains("S_BRNL") || type_name.contains("S_TUMU") || type_name.contains("NAPALM") || type_name.contains("XGRY") || type_name.contains("EXPL") {
+                    Some((WarheadVfxKind::GroundExplosion, WarheadBlastProfile::from_warhead(120, 1.2), false))
+                } else {
+                    None
+                }
+            };
+            let is_global_nuke_vfx = matches!(
+                mapped_vfx,
+                Some((
+                    crate::render::world_3d_fx::WarheadVfxKind::NukeIntroFlash
+                        | crate::render::world_3d_fx::WarheadVfxKind::NukeMushroom
+                        | crate::render::world_3d_fx::WarheadVfxKind::ReactorMeltdown,
+                    _,
+                    _
+                ))
+            );
+            let is_landmark_mushroom = is_global_nuke_vfx
+                || matches!(
+                    mapped_vfx,
+                    Some((crate::render::world_3d_fx::WarheadVfxKind::MiniMushroom, _, _))
+                );
+            if !pos_fog_visible(wpos) && !(is_storm_cloud || is_storm_bolt || is_global_nuke_vfx) {
+                if mapped_vfx.is_some() || explosion_fx_scale(&type_name).is_some() {
+                    hidden_3d_effect_ids.insert(anim_id);
+                }
                 continue;
             }
             if !(is_storm_cloud || is_storm_bolt || is_storm_explosion) {
@@ -6681,44 +6895,88 @@ fn classify_surface_impact(
                 );
             }
 
-            if let Some((scale, heavy)) = explosion_fx_scale(&type_name) {
+            if let Some((vfx_kind, vfx_profile, heavy)) = mapped_vfx {
                 let is_fresh = !world_3d.vfx.has_seen_anim(anim_id);
-                let surf = classify_surface_impact(live_terrain, &presentation.theater_name, wpos);
-                let surf_y = sample_terrain_world_y(live_terrain, wpos.x, wpos.z);
-                // When a non-heavy shell/warhead without Conventional=yes hits empty open water
-                // (not a ship exploding!), hide its blocky 2D land-explosion SHP billboard & fireball
-                // and replace it cleanly with our 3D volumetric water geyser & ripples.
-                let open_water_shell = !heavy
-                    && surf == crate::render::world_3d_fx::SurfaceImpactKind::Water
-                    && (wpos.y - surf_y).abs() <= 1.15
-                    && !frame.objects().any(|e| {
-                        let ex = f32::from(e.position.rx()) + 0.5;
-                        let ez = f32::from(e.position.ry()) + 0.5;
-                        let dx = ex - wpos.x;
-                        let dz = ez - wpos.z;
-                        dx * dx + dz * dz < 1.55 * 1.55
-                    });
-                if open_water_shell {
-                    hidden_3d_effect_ids.insert(anim_id);
-                    effect_world_positions.remove(&anim_id);
-                    if is_fresh {
-                        world_3d.vfx.mark_anim_seen(anim_id);
-                        let surf_pos = Vec3::new(wpos.x, surf_y, wpos.z);
-                        let power = (scale * 0.90).clamp(0.55, 1.8);
-                        world_3d.vfx.spawn_surface_impact_vfx(surf_pos, surf, power, live_terrain);
+                // Always hide the redundant 2D SHP billboard so only the crisp 3D effect renders!
+                hidden_3d_effect_ids.insert(anim_id);
+                effect_world_positions.remove(&anim_id);
+                if is_fresh {
+                    world_3d.vfx.mark_anim_seen(anim_id);
+                    let cull_rad = if heavy { 18.0 } else { 6.0 };
+                    let max_dist_sq = if heavy { 135.0 * 135.0 } else { 82.0 * 82.0 };
+                    // Never frustum- or distance-cull landmark mushroom clouds / nuke flashes so
+                    // zoomed-out overview cameras or late camera pans always see the rising cloud.
+                    if is_landmark_mushroom
+                        || (in_view(wpos, cull_rad) && _eye.distance_squared(wpos) <= max_dist_sq)
+                    {
+                        let surf = classify_surface_impact(live_terrain, &presentation.theater_name, wpos);
+                        let surf_y = sample_terrain_world_y(live_terrain, wpos.x, wpos.z);
+                        let open_water_shell = !heavy
+                            && surf == crate::render::world_3d_fx::SurfaceImpactKind::Water
+                            && (wpos.y - surf_y).abs() <= 1.15
+                            && !frame.objects().any(|e| {
+                                let ex = f32::from(e.position.rx()) + 0.5;
+                                let ez = f32::from(e.position.ry()) + 0.5;
+                                let dx = ex - wpos.x;
+                                let dz = ez - wpos.z;
+                                dx * dx + dz * dz < 1.55 * 1.55
+                            });
+                        let spawn_pos = Vec3::new(wpos.x, wpos.y.max(surf_y + 0.05), wpos.z);
+                        let final_kind = if open_water_shell {
+                            crate::render::world_3d_fx::WarheadVfxKind::WaterSplash
+                        } else {
+                            vfx_kind
+                        };
+                        world_3d.vfx.spawn_warhead_vfx(final_kind, spawn_pos, Vec3::Y, vfx_profile, live_terrain);
                     }
-                } else {
-                    world_3d.vfx.register_explosion_if_new(anim_id, wpos, scale, heavy);
-                    // Only genuine shell/artillery/bomb explosions kick up ground sand/dirt/concrete plumes (skip tiny bullet puffs!)
-                    if is_fresh && (heavy || scale >= 0.60) {
-                        if (wpos.y - surf_y).abs() <= 1.35 {
+                }
+                if is_fresh && (cam_state.fps_active || cam_state.fps_unit_id.is_some()) {
+                    let dist = _eye.distance(wpos);
+                    let max_r = if heavy { 15.0 } else { 9.5 };
+                    if dist < max_r {
+                        let falloff = (1.0 - dist / max_r).powi(2);
+                        let amp = falloff * if heavy { 0.85 } else { 0.42 } * vfx_profile.power.clamp(0.5, 1.8);
+                        pending_blast_shake = pending_blast_shake.max(amp);
+                    }
+                }
+            } else if let Some((scale, heavy)) = explosion_fx_scale(&type_name) {
+                let is_fresh = !world_3d.vfx.has_seen_anim(anim_id);
+                // Hide redundant 2D SHP billboard whenever our 3D effect handles the explosion!
+                hidden_3d_effect_ids.insert(anim_id);
+                effect_world_positions.remove(&anim_id);
+                let cull_rad = if heavy { 18.0 } else { 6.0 };
+                let max_dist_sq = if heavy { 135.0 * 135.0 } else { 82.0 * 82.0 };
+                if is_fresh {
+                    if !in_view(wpos, cull_rad) || _eye.distance_squared(wpos) > max_dist_sq {
+                        world_3d.vfx.mark_anim_seen(anim_id);
+                    } else {
+                        let surf = classify_surface_impact(live_terrain, &presentation.theater_name, wpos);
+                        let surf_y = sample_terrain_world_y(live_terrain, wpos.x, wpos.z);
+                        let open_water_shell = !heavy
+                            && surf == crate::render::world_3d_fx::SurfaceImpactKind::Water
+                            && (wpos.y - surf_y).abs() <= 1.15
+                            && !frame.objects().any(|e| {
+                                let ex = f32::from(e.position.rx()) + 0.5;
+                                let ez = f32::from(e.position.ry()) + 0.5;
+                                let dx = ex - wpos.x;
+                                let dz = ez - wpos.z;
+                                dx * dx + dz * dz < 1.55 * 1.55
+                            });
+                        if open_water_shell {
+                            world_3d.vfx.mark_anim_seen(anim_id);
                             let surf_pos = Vec3::new(wpos.x, surf_y, wpos.z);
-                            let power = (scale * if heavy { 1.25 } else { 0.85 }).clamp(0.48, 2.2);
+                            let power = (scale * 0.90).clamp(0.55, 1.8);
                             world_3d.vfx.spawn_surface_impact_vfx(surf_pos, surf, power, live_terrain);
+                        } else {
+                            world_3d.vfx.register_explosion_if_new(anim_id, wpos, scale, heavy);
+                            if (heavy || scale >= 0.60) && (wpos.y - surf_y).abs() <= 1.35 {
+                                let surf_pos = Vec3::new(wpos.x, surf_y, wpos.z);
+                                let power = (scale * if heavy { 1.25 } else { 0.85 }).clamp(0.48, 2.2);
+                                world_3d.vfx.spawn_surface_impact_vfx(surf_pos, surf, power, live_terrain);
+                            }
                         }
                     }
                 }
-                // Restrained first-person camera shockwave micro-shake on nearby heavy explosions!
                 if is_fresh && (cam_state.fps_active || cam_state.fps_unit_id.is_some()) {
                     let dist = _eye.distance(wpos);
                     let max_r = if heavy { 15.0 } else { 9.5 };
@@ -6794,11 +7052,11 @@ fn classify_surface_impact(
                     Vec3::Y
                 };
                 let nuke_rocket = world_3d
-                    .custom_vxl_limbs_at_frame(device, "NAMISL_ROCKET", 0)
+                    .custom_vxl_limbs_at_frame_async(device, "NAMISL_ROCKET", 0)
                     .map(|(l, mh, _)| ("NAMISL_ROCKET", l, mh, false))
                     .or_else(|| {
                         world_3d
-                            .custom_vxl_limbs_at_frame(device, "NAMISL", 0)
+                            .custom_vxl_limbs_at_frame_async(device, "NAMISL", 0)
                             .map(|(l, mh, _)| {
                                 let warhead_only = l.len() >= 2;
                                 ("NAMISL", l, mh, warhead_only)
@@ -8028,13 +8286,100 @@ fn classify_surface_impact(
     // The 2D LineTrail is already represented by the 3D flight history.
     world_3d.vfx.append_missile_trails(&mut fx_add_verts, cam_forward, &beam_fog_visible);
 
-    world_3d.vfx.append_geometry(
+    world_3d.vfx.append_geometry_culled(
         cam_right,
         cam_up,
+        Some(&view_planes),
         &mut fx_solid_verts,
         &mut fx_alpha_verts,
         &mut fx_add_verts,
     );
+
+    // True 3D World-Space Battlefield Rain & Snow:
+    // Straight world-space falling streaks/flakes distributed across the battlefield around `focus`
+    // (NOT glued to the camera lens, NEVER curves into arcs at any camera angle, and naturally
+    // occluded by 3D buildings, bridges, cliffs & ground!).
+    if mc_enabled_f > 0.5
+        && weather_intensity > 0.01
+        && !matches!(weather_kind, crate::render::mc_shaderpack::McWeatherKind::Clear)
+        && (theater - 4.0).abs() > 0.25
+    {
+        let is_snow_precip = weather_kind == crate::render::mc_shaderpack::McWeatherKind::Snow
+            || (theater - 1.0).abs() < 0.25;
+        let is_storm = weather_kind == crate::render::mc_shaderpack::McWeatherKind::Storm;
+        let count: u32 = if is_snow_precip {
+            (180.0 + 180.0 * weather_intensity).round() as u32
+        } else {
+            (if is_storm { 420.0 } else { 260.0 } * weather_intensity).round().max(80.0) as u32
+        };
+        let span = if cam_state.fps_active { 24.0_f32 } else { (cam_state.distance * 1.15).clamp(26.0, 56.0) };
+        let ceiling = 14.0_f32;
+        let base_gx = focus.x;
+        let base_gz = focus.z;
+        let t_w = now_secs as f32;
+        let wind_x = if is_storm { 2.6_f32 } else if is_snow_precip { 0.7_f32 } else { 1.1_f32 };
+        let wind_z = if is_storm { 1.3_f32 } else if is_snow_precip { 0.35_f32 } else { 0.55_f32 };
+        let hash_u = |n: u32| -> f32 {
+            let mut h = n.wrapping_mul(747796405).wrapping_add(2891336453);
+            h = ((h >> ((h >> 28).wrapping_add(4))) ^ h).wrapping_mul(277803737);
+            ((h ^ (h >> 22)) & 0x00ff_ffff) as f32 / 16_777_215.0
+        };
+        let daylight = cel.daylight;
+        let drop_rgb = if is_snow_precip {
+            let c = 0.58 + 0.40 * daylight;
+            [c * 0.94, c * 0.97, c.min(1.0)]
+        } else {
+            let c = 0.34 + 0.46 * daylight + 0.25 * lightning_flash;
+            [c * 0.86, c * 0.93, c.min(1.0)]
+        };
+        let alpha = if is_snow_precip { 0.68 } else if is_storm { 0.30 } else { 0.22 };
+        for i in 0..count {
+            let seed = i.wrapping_mul(1664525).wrapping_add(1013904223);
+            let rx = (hash_u(seed) - 0.5) * span;
+            let rz = (hash_u(seed.wrapping_add(1)) - 0.5) * span;
+            let phase = hash_u(seed.wrapping_add(2));
+            let speed = if is_snow_precip {
+                1.8 + 1.2 * hash_u(seed.wrapping_add(3))
+            } else {
+                (if is_storm { 22.0 } else { 16.0 }) + 6.0 * hash_u(seed.wrapping_add(3))
+            };
+            let fall = (phase * ceiling + t_w * speed).rem_euclid(ceiling);
+            let frac = fall / ceiling;
+            let wx = base_gx + rx + wind_x * (frac - 0.5) * if is_snow_precip { 2.8 } else { 1.4 }
+                + if is_snow_precip { (t_w * 1.4 + phase * 18.0).sin() * 0.45 } else { 0.0 };
+            let wz = base_gz + rz + wind_z * (frac - 0.5) * if is_snow_precip { 2.8 } else { 1.4 }
+                + if is_snow_precip { (t_w * 1.1 + phase * 13.0).cos() * 0.45 } else { 0.0 };
+            let gy = sample_terrain_world_y(live_terrain, wx, wz);
+            let wy = gy + (1.0 - frac) * ceiling;
+            if wy < gy + 0.06 {
+                continue;
+            }
+            if is_snow_precip {
+                let sz = 0.045 + 0.03 * hash_u(seed.wrapping_add(4));
+                crate::render::world_3d_fx::push_glow_disc(
+                    &mut fx_add_verts,
+                    Vec3::new(wx, wy, wz),
+                    sz,
+                    cam_right,
+                    cam_up,
+                    [drop_rgb[0], drop_rgb[1], drop_rgb[2], alpha * (1.0 - (frac - 0.5).abs() * 0.6)],
+                );
+            } else {
+                let tail_len = if is_storm { 1.25 } else { 0.88 };
+                let dir = Vec3::new(-wind_x * 0.10, -1.0, -wind_z * 0.10).normalize_or(Vec3::NEG_Y);
+                let head = Vec3::new(wx, wy, wz);
+                let tail = head - dir * tail_len;
+                push_tapered_streak(
+                    &mut fx_add_verts,
+                    tail,
+                    head,
+                    cam_forward,
+                    0.015,
+                    [drop_rgb[0], drop_rgb[1], drop_rgb[2], alpha * (1.0 - frac * 0.25)],
+                );
+            }
+        }
+    }
 
     // Gather 3D SHP/Atlas billboards in deterministic stage order:
     //   0: ground overlays (flat ore, gems, rails, low bridges)
@@ -8049,10 +8394,11 @@ fn classify_surface_impact(
     let overlay_registry = rules.map(|r| r.overlay_registry());
     let live_overlay_grid = sim_pres.and_then(|rt| rt.simulation.overlay_grid());
 
+    let t_before_bridges = Instant::now();
     let mut ground_overlay_billboards: Vec<BillboardInstanceGpu> = Vec::new();
     let mut bridge_deck_billboards: Vec<BillboardInstanceGpu> = Vec::new();
     let mut wall_billboards: Vec<BillboardInstanceGpu> = Vec::new();
-    use super::view_3d_bridges::{deck_spans, fallback_billboard, is_bridge_overlay};
+    use super::view_3d_bridges::{deck_spans_for_cells, fallback_billboard, is_bridge_overlay};
     if let (Some(terrain), Some(overlays)) = (live_terrain, live_overlay_grid) {
         let visible = |rx, ry| {
             !fog_enabled
@@ -8064,15 +8410,22 @@ fn classify_surface_impact(
                     })
                 })
         };
+        let bridge_cells: Vec<(u16, u16)> = world_3d
+            .cached_bridge_cells(terrain, overlays, |id| {
+                is_bridge_overlay(id, presentation.overlay_names.get(&id).map(String::as_str))
+            })
+            .to_vec();
         let mut modeled = HashSet::new();
-        for span in deck_spans(terrain, overlays) {
+        for span in deck_spans_for_cells(terrain, overlays, &presentation.overlay_names, &bridge_cells) {
             let ((x0, x1), (y0, y1)) = span.cell_bounds();
             if !(y0..=y1).any(|ry| (x0..=x1).any(|rx| visible(rx, ry))) {
                 continue;
             }
             if emit_smoke_tick {
                 for edge in span.break_edges(terrain).into_iter().flatten() {
-                    world_3d.vfx.spawn_damage_smoke(edge, true, 0.9);
+                    if in_view(edge, 3.0) && _eye.distance_squared(edge) <= 68.0 * 68.0 {
+                        world_3d.vfx.spawn_damage_smoke(edge, true, 0.9);
+                    }
                 }
             }
             let panels = span.sections().map(|(section, pier)| {
@@ -8101,7 +8454,12 @@ fn classify_surface_impact(
                 }
                 continue;
             }
-            // Nonstandard or missing SHP canvases keep the supplied GLB fallback.
+            // Nonstandard or missing SHP canvases keep the supplied GLB fallback ONLY for
+            // genuine multi-cell raised bridges (never hallucinate a 3D GLB bridge on random
+            // land/water cells when a low-bridge sprite is missing or nonstandard!).
+            if !span.raised() || !span.is_multi_cell() {
+                continue;
+            }
             let (intact, damaged) = span.asset_keys();
             let Some((key, model)) = damaged.into_iter().chain([intact]).find_map(|key| {
                 world_3d.custom_glb_max_y(device, queue, batch_renderer, key)?;
@@ -8130,8 +8488,8 @@ fn classify_surface_impact(
 
         // A missing model falls back to the live overlay's art, independently
         // of the camera used to gather the 2D terrain pass.
-        for cell in terrain.iter() {
-            let (rx, ry) = (cell.rx, cell.ry);
+        for &(rx, ry) in &bridge_cells {
+            let Some(cell) = terrain.cell(rx, ry) else { continue };
             let overlay = overlays.cell(rx, ry);
             let Some(id) = overlay.overlay_id else { continue };
             let Some(name) = presentation.overlay_names.get(&id) else { continue };
@@ -8168,6 +8526,7 @@ fn classify_surface_impact(
             }
         }
     }
+    let t_after_bridges = Instant::now();
 
     // Populate remaining overlays (ore, gems, rails, walls) from CellBodyDraw sweep
     for (idx, (&draw, inst)) in data
@@ -8200,6 +8559,16 @@ fn classify_surface_impact(
         let cell_level = live_terrain
             .and_then(|rt| rt.cell(rx, ry))
             .map_or(0, |c| c.level);
+        if !in_view(
+            Vec3::new(
+                rx as f32 + 0.5,
+                f32::from(cell_level as i8) * ELEVATION_TO_WORLD,
+                ry as f32 + 0.5,
+            ),
+            2.5,
+        ) {
+            continue;
+        }
         let (sx, sy) = crate::map::terrain::iso_to_screen(rx, ry, cell_level);
         let cell_ground_cx = sx + crate::map::terrain::TILE_WIDTH * 0.5;
         let cell_ground_cy = sy + crate::map::terrain::TILE_HEIGHT * 0.5;
@@ -8257,7 +8626,7 @@ fn classify_surface_impact(
                     let en = connections & 0x08 != 0;
                     let gawall_vxl_drawn = if prefix == Some("WALL_GA")
                         && let Some((limbs, _model_h, _)) =
-                            world_3d.custom_vxl_limbs_at_frame(device, "GAWALL", 0)
+                            world_3d.custom_vxl_limbs_at_frame_async(device, "GAWALL", 0)
                         && limbs.len() >= 3
                     {
                         let wall_anchor = Mat4::from_translation(Vec3::new(
@@ -8463,74 +8832,78 @@ fn classify_surface_impact(
                         ));
                         rendered_3d_resource = true;
                     } else if is_tiberium {
-                        let is_gem = overlay_name
-                            .is_some_and(|n| n.to_ascii_uppercase().contains("GEM"));
-                        let prefix = if is_gem { "GEM" } else { "ORE" };
-                        let variant = ((rx as usize).wrapping_mul(31) + (ry as usize).wrapping_mul(17)) % 3;
-                        let key = format!("{prefix}_{variant}");
-                        // Collection minerals use the overlay art index and twelve growth levels.
-                        // TIB2_01 and related aliases use the same image as TIB01.
-                        let model_key = overlay_name.and_then(|name| {
-                            let upper = name.to_ascii_uppercase();
-                            let family = if is_gem { "GEM" } else { "TIB" };
-                            let suffix = upper.strip_prefix(family)?;
-                            let id = suffix.rsplit('_').next()?.parse::<u8>().ok()?;
-                            if !(1..=if is_gem { 12 } else { 20 }).contains(&id) {
-                                return None;
-                            }
-                            let amount = live_overlay_grid
-                                .map_or(4, |g| g.cell(rx, ry).overlay_data)
-                                .min(11) + 1;
-                            let snow = if is_snow_theater { "_SNO" } else { "" };
-                            Some(format!("{family}{id:02}_{amount:02}{snow}"))
-                        });
-                        if let Some(vxl_id) = model_key
-                            && let Some((limbs, _, _)) =
-                                world_3d.custom_vxl_limbs_at_frame(device, &vxl_id, 0)
-                        {
-                            let anchor = Mat4::from_translation(Vec3::new(
-                                rx as f32 + 0.5, ground_y + 0.012, ry as f32 + 0.5,
-                            )) * basis * Mat4::from_scale(Vec3::splat(42.4264 / 68.0));
-                            for (limb_idx, local) in limbs.into_iter().enumerate() {
-                                voxel_draws.push((
-                                    VoxelMeshKey::new(&vxl_id, 0, 0, limb_idx),
-                                    VoxelInstanceGpu {
-                                        model: (anchor * local).to_cols_array_2d(),
+                        if !in_view(Vec3::new(rx as f32 + 0.5, ground_y, ry as f32 + 0.5), 1.5) {
+                            rendered_3d_resource = true;
+                        } else {
+                            let is_gem = overlay_name
+                                .is_some_and(|n| n.to_ascii_uppercase().contains("GEM"));
+                            let prefix = if is_gem { "GEM" } else { "ORE" };
+                            let variant = ((rx as usize).wrapping_mul(31) + (ry as usize).wrapping_mul(17)) % 3;
+                            let key = format!("{prefix}_{variant}");
+                            // Collection minerals use the overlay art index and twelve growth levels.
+                            // TIB2_01 and related aliases use the same image as TIB01.
+                            let model_key = overlay_name.and_then(|name| {
+                                let upper = name.to_ascii_uppercase();
+                                let family = if is_gem { "GEM" } else { "TIB" };
+                                let suffix = upper.strip_prefix(family)?;
+                                let id = suffix.rsplit('_').next()?.parse::<u8>().ok()?;
+                                if !(1..=if is_gem { 12 } else { 20 }).contains(&id) {
+                                    return None;
+                                }
+                                let amount = live_overlay_grid
+                                    .map_or(4, |g| g.cell(rx, ry).overlay_data)
+                                    .min(11) + 1;
+                                let snow = if is_snow_theater { "_SNO" } else { "" };
+                                Some(format!("{family}{id:02}_{amount:02}{snow}"))
+                            });
+                            if let Some(vxl_id) = model_key
+                                && let Some((limbs, _, _)) =
+                                    world_3d.custom_vxl_limbs_at_frame_async(device, &vxl_id, 0)
+                            {
+                                let anchor = Mat4::from_translation(Vec3::new(
+                                    rx as f32 + 0.5, ground_y + 0.012, ry as f32 + 0.5,
+                                )) * basis * Mat4::from_scale(Vec3::splat(42.4264 / 68.0));
+                                for (limb_idx, local) in limbs.into_iter().enumerate() {
+                                    voxel_draws.push((
+                                        VoxelMeshKey::new(&vxl_id, 0, 0, limb_idx),
+                                        VoxelInstanceGpu {
+                                            model: (anchor * local).to_cols_array_2d(),
+                                            tint_alpha,
+                                            remap_and_pal: [0, 0],
+                                            slice_params: [1.0, 0.0, 1.0, 0.0],
+                                        },
+                                    ));
+                                }
+                                rendered_3d_resource = true;
+                            } else if world_3d
+                                .custom_glb_max_y(device, queue, batch_renderer, &key)
+                                .is_some()
+                            {
+                                let growth = live_overlay_grid
+                                    .map_or(4, |g| g.cell(rx, ry).overlay_data)
+                                    .min(11) as f32;
+                                let scale = 0.72 + (growth / 11.0) * 0.42;
+                                let yaw = ((rx as u32)
+                                    .wrapping_mul(73)
+                                    .wrapping_add((ry as u32).wrapping_mul(37))
+                                    % 360) as f32
+                                    * (std::f32::consts::TAU / 360.0);
+                                let model = Mat4::from_translation(Vec3::new(
+                                    rx as f32 + 0.5,
+                                    ground_y,
+                                    ry as f32 + 0.5,
+                                )) * Mat4::from_rotation_y(yaw)
+                                    * Mat4::from_scale(Vec3::new(scale * 1.12, scale, scale * 1.12));
+                                mesh_draws.push((
+                                    key,
+                                    MeshInstanceGpu {
+                                        model: model.to_cols_array_2d(),
                                         tint_alpha,
-                                        remap_and_pal: [0, 0],
-                                        slice_params: [1.0, 0.0, 1.0, 0.0],
+                                        house_rgb: [0.0; 4],
                                     },
                                 ));
+                                rendered_3d_resource = true;
                             }
-                            rendered_3d_resource = true;
-                        } else if world_3d
-                            .custom_glb_max_y(device, queue, batch_renderer, &key)
-                            .is_some()
-                        {
-                            let growth = live_overlay_grid
-                                .map_or(4, |g| g.cell(rx, ry).overlay_data)
-                                .min(11) as f32;
-                            let scale = 0.72 + (growth / 11.0) * 0.42;
-                            let yaw = ((rx as u32)
-                                .wrapping_mul(73)
-                                .wrapping_add((ry as u32).wrapping_mul(37))
-                                % 360) as f32
-                                * (std::f32::consts::TAU / 360.0);
-                            let model = Mat4::from_translation(Vec3::new(
-                                rx as f32 + 0.5,
-                                ground_y,
-                                ry as f32 + 0.5,
-                            )) * Mat4::from_rotation_y(yaw)
-                                * Mat4::from_scale(Vec3::new(scale * 1.12, scale, scale * 1.12));
-                            mesh_draws.push((
-                                key,
-                                MeshInstanceGpu {
-                                    model: model.to_cols_array_2d(),
-                                    tint_alpha,
-                                    house_rgb: [0.0; 4],
-                                },
-                            ));
-                            rendered_3d_resource = true;
                         }
                     }
                     if !rendered_3d_resource {
@@ -8651,13 +9024,70 @@ fn classify_surface_impact(
         }
     }
 
+    let t_before_billboards = Instant::now();
+    // Spatial hash grids eliminate O(billboards * entities) scans on 8-AI large maps.
+    const SCREEN_BUCKET_PX: f32 = 128.0;
+    const STRUCT_BUCKET_CELLS: f32 = 4.0;
+    let mut anchor_buckets: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+    let mut replaced_struct_buckets: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+    for (idx, a) in shp_anchors.iter().enumerate() {
+        let mut insert_screen_rect = |pt: [f32; 2]| {
+            let bx0 = ((pt[0] - a.half_w_px) / SCREEN_BUCKET_PX).floor() as i32;
+            let bx1 = ((pt[0] + a.half_w_px) / SCREEN_BUCKET_PX).floor() as i32;
+            let by0 = ((pt[1] - a.half_h_up_px) / SCREEN_BUCKET_PX).floor() as i32;
+            let by1 = ((pt[1] + a.half_h_down_px) / SCREEN_BUCKET_PX).floor() as i32;
+            for by in by0..=by1 {
+                for bx in bx0..=bx1 {
+                    let list = anchor_buckets.entry((bx, by)).or_default();
+                    if list.last().copied() != Some(idx) {
+                        list.push(idx);
+                    }
+                }
+            }
+        };
+        insert_screen_rect(a.iso_screen);
+        if (a.pose_screen[0] - a.iso_screen[0]).abs() > 0.5
+            || (a.pose_screen[1] - a.iso_screen[1]).abs() > 0.5
+        {
+            insert_screen_rect(a.pose_screen);
+        }
+        if a.replaced_by_vxl && a.is_structure {
+            let wx0 = ((a.foot_min_xz[0] - 0.55) / STRUCT_BUCKET_CELLS).floor() as i32;
+            let wx1 = ((a.foot_max_xz[0] + 0.55) / STRUCT_BUCKET_CELLS).floor() as i32;
+            let wz0 = ((a.foot_min_xz[1] - 0.55) / STRUCT_BUCKET_CELLS).floor() as i32;
+            let wz1 = ((a.foot_max_xz[1] + 0.55) / STRUCT_BUCKET_CELLS).floor() as i32;
+            for wz in wz0..=wz1 {
+                for wx in wx0..=wx1 {
+                    replaced_struct_buckets.entry((wx, wz)).or_default().push(idx);
+                }
+            }
+        }
+    }
+    let mut replaced_anim_buckets: HashMap<(i32, i32), Vec<[f32; 2]>> = HashMap::new();
+    for &[ax, ay] in &replaced_building_anim_screens {
+        let bx0 = ((ax - 105.0) / SCREEN_BUCKET_PX).floor() as i32;
+        let bx1 = ((ax + 105.0) / SCREEN_BUCKET_PX).floor() as i32;
+        let by0 = ((ay - 160.0) / SCREEN_BUCKET_PX).floor() as i32;
+        let by1 = ((ay + 120.0) / SCREEN_BUCKET_PX).floor() as i32;
+        for by in by0..=by1 {
+            for bx in bx0..=bx1 {
+                replaced_anim_buckets.entry((bx, by)).or_default().push([ax, ay]);
+            }
+        }
+    }
+
     fn find_parent_anchor(
         anchors: &[ShpParentAnchor],
+        anchor_buckets: &HashMap<(i32, i32), Vec<usize>>,
         spr_cx: f32,
         spr_cy: f32,
     ) -> Option<usize> {
+        let bx = (spr_cx / SCREEN_BUCKET_PX).floor() as i32;
+        let by = (spr_cy / SCREEN_BUCKET_PX).floor() as i32;
+        let candidates = anchor_buckets.get(&(bx, by))?;
         let mut best: Option<(f32, usize)> = None;
-        for (idx, a) in anchors.iter().enumerate() {
+        for &idx in candidates {
+            let a = &anchors[idx];
             for pt in [a.iso_screen, a.pose_screen] {
                 let dx = (spr_cx - pt[0]).abs();
                 let dy = spr_cy - pt[1];
@@ -8788,9 +9218,16 @@ fn classify_surface_impact(
         if !is_damage_fire
             && !is_hang_below
             && !matches!(target, ObjectTexture::TerrainShp(_))
-            && replaced_building_anim_screens.iter().any(|&[ax, ay]| {
-                (spr_cx - ax).abs() <= 105.0 && (-160.0..=120.0).contains(&(spr_cy - ay))
-            })
+            && replaced_anim_buckets
+                .get(&(
+                    (spr_cx / SCREEN_BUCKET_PX).floor() as i32,
+                    (spr_cy / SCREEN_BUCKET_PX).floor() as i32,
+                ))
+                .is_some_and(|bucket| {
+                    bucket.iter().any(|&[ax, ay]| {
+                        (spr_cx - ax).abs() <= 105.0 && (-160.0..=120.0).contains(&(spr_cy - ay))
+                    })
+                })
         {
             return;
         }
@@ -8819,7 +9256,7 @@ fn classify_surface_impact(
                 exact_pos - cam_fwd * sub_depth_bias
             }
         } else if !matches!(target, ObjectTexture::TerrainShp(_))
-            && let Some(parent_idx) = find_parent_anchor(anchors, spr_cx, spr_cy)
+            && let Some(parent_idx) = find_parent_anchor(anchors, &anchor_buckets, spr_cx, spr_cy)
         {
             let parent = &mut anchors[parent_idx];
             if parent.replaced_by_vxl {
@@ -8881,14 +9318,20 @@ fn classify_surface_impact(
                 // Building-base SHP sprites whose projected footprint lies on a 3D-replaced
                 // structure (e.g. 4x4 Naval Shipyards or Weather Control) must never bleed through.
                 if record_height
-                    && anchors.iter().any(|a| {
-                        a.replaced_by_vxl
-                            && a.is_structure
-                            && world_anchor.x >= a.foot_min_xz[0] - 0.55
-                            && world_anchor.x <= a.foot_max_xz[0] + 0.55
-                            && world_anchor.z >= a.foot_min_xz[1] - 0.55
-                            && world_anchor.z <= a.foot_max_xz[1] + 0.55
-                    })
+                    && replaced_struct_buckets
+                        .get(&(
+                            (world_anchor.x / STRUCT_BUCKET_CELLS).floor() as i32,
+                            (world_anchor.z / STRUCT_BUCKET_CELLS).floor() as i32,
+                        ))
+                        .is_some_and(|bucket| {
+                            bucket.iter().any(|&idx| {
+                                let a = &anchors[idx];
+                                world_anchor.x >= a.foot_min_xz[0] - 0.55
+                                    && world_anchor.x <= a.foot_max_xz[0] + 0.55
+                                    && world_anchor.z >= a.foot_min_xz[1] - 0.55
+                                    && world_anchor.z <= a.foot_max_xz[1] + 0.55
+                            })
+                        })
                 {
                     return;
                 }
@@ -9087,7 +9530,7 @@ fn classify_surface_impact(
                 push_field_wall_geometry(&mut fx_solid_verts, center, 0, false, style, ghost_tint, has_kremlin_post);
             } else if wall_prefix == Some("WALL_GA")
                 && let Some((limbs, _model_h, _)) =
-                    world_3d.custom_vxl_limbs_at_frame(device, "GAWALL", 0)
+                    world_3d.custom_vxl_limbs_at_frame_async(device, "GAWALL", 0)
                 && !limbs.is_empty()
             {
                 voxel_draws.push((
@@ -9127,7 +9570,7 @@ fn classify_surface_impact(
                     },
                 ));
             } else if let Some((limbs, _model_h, _)) =
-                world_3d.custom_vxl_limbs_at_frame(device, &upper_armed, 0)
+                world_3d.custom_vxl_limbs_at_frame_async(device, &upper_armed, 0)
             {
                 let ghost_align = if upper_armed == "NATBNK" {
                     Mat4::from_translation(Vec3::new(0.0, 0.0, -1.90))
@@ -9151,45 +9594,8 @@ fn classify_surface_impact(
         }
     }
 
-    // 6. Live 3D Rubber-Band Box-Select Rectangle
-    if let Some((b_min_x, b_min_y, b_max_x, b_max_y)) = drag_rect_opt {
-        let vx = viewport_rect[0] as f32;
-        let vy = viewport_rect[1] as f32;
-        let vw = viewport_rect[2].max(1) as f32;
-        let vh = viewport_rect[3].max(1) as f32;
-        let inv_vp = view_proj.inverse();
-        let unproj_rect_pt = |sx: f32, sy: f32| -> Vec3 {
-            let nx = ((sx - vx) / vw) * 2.0 - 1.0;
-            let ny = 1.0 - ((sy - vy) / vh) * 2.0;
-            inv_vp.project_point3(Vec3::new(nx, ny, 0.04))
-        };
-        let norm = [0.0_f32, 1.0, 0.0];
-        let uv = [0.0_f32, 0.0];
-        let push_screen_quad = |fx: &mut Vec<FxVertex3D>,
-                                x0: f32,
-                                y0: f32,
-                                x1: f32,
-                                y1: f32,
-                                color: [f32; 4]| {
-            let p00 = unproj_rect_pt(x0, y0);
-            let p10 = unproj_rect_pt(x1, y0);
-            let p11 = unproj_rect_pt(x1, y1);
-            let p01 = unproj_rect_pt(x0, y1);
-            let v00 = FxVertex3D { pos: p00.to_array(), normal: norm, uv, color };
-            let v10 = FxVertex3D { pos: p10.to_array(), normal: norm, uv, color };
-            let v11 = FxVertex3D { pos: p11.to_array(), normal: norm, uv, color };
-            let v01 = FxVertex3D { pos: p01.to_array(), normal: norm, uv, color };
-            fx.extend_from_slice(&[v00, v10, v11, v00, v11, v01]);
-        };
-        let fill_col = [0.22_f32, 0.90, 0.38, 0.14];
-        let edge_col = [0.36_f32, 1.0, 0.48, 0.94];
-        let b = 2.0_f32;
-        push_screen_quad(&mut fx_add_verts, b_min_x, b_min_y, b_max_x, b_max_y, fill_col);
-        push_screen_quad(&mut fx_add_verts, b_min_x, b_min_y, b_max_x, b_min_y + b, edge_col);
-        push_screen_quad(&mut fx_add_verts, b_min_x, b_max_y - b, b_max_x, b_max_y, edge_col);
-        push_screen_quad(&mut fx_add_verts, b_min_x, b_min_y, b_min_x + b, b_max_y, edge_col);
-        push_screen_quad(&mut fx_add_verts, b_max_x - b, b_min_y, b_max_x, b_max_y, edge_col);
-    }
+    // 6. Live 3D Rubber-Band Box-Select Rectangle is rendered unoccluded in
+    // `view_3d_hud::append_3d_tactical_aids` -> `hud_solid_verts` (never fog-clipped or post-distorted).
 
     let resolved_hud_anchors: Vec<super::view_3d_hud::HudEntityAnchor> = hud_anchors
         .into_iter()
@@ -9257,13 +9663,11 @@ fn classify_surface_impact(
             vm_magnet_target_world = cam_3d.fps_magnet_target_world;
         }
     }
-    if !dirty_sim_bounds.is_empty() && !state.match_state.session_mode().is_network()
-        && let Some(rt) = state
+    if !dirty_sim_bounds.is_empty() && !state.match_state.session_mode().is_network() {
+        state
             .match_state
             .sim_runtime
-            .write_sim(crate::app::match_runtime::sim_host::SimWrite::Command)
-    {
-        rt.simulation.update_fps_entity_local_bounds(&dirty_sim_bounds);
+            .update_fps_entity_local_bounds_deferred(&dirty_sim_bounds);
     }
     if let (Some(mw_v), true) = (
         vm_muzzle_view,
@@ -9412,6 +9816,7 @@ fn classify_surface_impact(
     if let Some(world_3d) = state.renderer.world_3d_renderer.as_mut() {
         world_3d.set_viewmodel_fx_add_verts(vm_fx_verts);
     }
+    let t_before_hud = Instant::now();
     let mut badges_2d = super::view_3d_hud::Badges3d2d::default();
     super::view_3d_hud::append_3d_tactical_aids(
         state,
@@ -9422,6 +9827,7 @@ fn classify_surface_impact(
         cam_forward,
         now_secs,
         fps_unit_id,
+        drag_rect_opt,
         &resolved_hud_anchors,
         &mut fx_solid_verts,
         &mut fx_add_verts,
@@ -9430,6 +9836,7 @@ fn classify_surface_impact(
         &mut badges_2d,
     );
 
+    let t_before_pass = Instant::now();
     if let Some(world_3d) = state.renderer.world_3d_renderer.as_mut() {
         world_3d.render_pass(
             &state.renderer.gpu.device,
@@ -9462,6 +9869,35 @@ fn classify_surface_impact(
         viewport_rect,
         &badges_2d,
     );
+    let t_end = Instant::now();
+    let total_ms = t_end.duration_since(t_3d_start).as_secs_f64() * 1000.0;
+    if total_ms >= 22.0 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static LAST_SLOW_LOG_MS: AtomicU64 = AtomicU64::new(0);
+        let now_ms = (now_secs * 1000.0) as u64;
+        let prev = LAST_SLOW_LOG_MS.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(prev) >= 2000
+            && LAST_SLOW_LOG_MS
+                .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            let terrain_ms = t_after_terrain.duration_since(t_3d_start).as_secs_f64() * 1000.0;
+            let fog_ms = t_after_fog.duration_since(t_before_fog).as_secs_f64() * 1000.0;
+            let entities_ms = t_before_bridges.duration_since(t_after_fog).as_secs_f64() * 1000.0;
+            let bridges_ms = t_after_bridges.duration_since(t_before_bridges).as_secs_f64() * 1000.0;
+            let overlays_ms = t_before_billboards.duration_since(t_after_bridges).as_secs_f64() * 1000.0;
+            let billboards_ms = t_before_hud.duration_since(t_before_billboards).as_secs_f64() * 1000.0;
+            let hud_ms = t_before_pass.duration_since(t_before_hud).as_secs_f64() * 1000.0;
+            let pass_ms = t_end.duration_since(t_before_pass).as_secs_f64() * 1000.0;
+            log::warn!(
+                "3D frame slow ({total_ms:.1} ms): terrain={terrain_ms:.1} fog={fog_ms:.1} entities={entities_ms:.1} bridges={bridges_ms:.1} overlays={overlays_ms:.1} billboards={billboards_ms:.1} hud={hud_ms:.1} pass={pass_ms:.1} (voxels={} meshes={} bb={} anchors={})",
+                voxel_draws.len(),
+                mesh_draws.len(),
+                billboard_instances.len(),
+                resolved_hud_anchors.len(),
+            );
+        }
+    }
 }
 
 /// Oscillating scan angle (radians) so radar dishes sweep back and forth (~+-39 deg)
@@ -9480,7 +9916,7 @@ fn rotate_around_vxl_pivot(piv: Vec3, angle_z: f32) -> Mat4 {
 /// CRM60 uses the eight compass sprites; CRFlakGuyGun uses GUNFIRE.
 fn weapon_anim_replaced(name: &str) -> bool {
     matches!(name,
-        "CDGAS" | "GUNFIRE" | "GUNFIRE2" | "RING1" | "UCFLASH" | "UCCONS" | "UCINIT"
+        "GUNFIRE" | "GUNFIRE2" | "RING1" | "UCFLASH" | "UCCONS" | "UCINIT"
         | "MGUN-N" | "MGUN-NE" | "MGUN-E" | "MGUN-SE"
         | "MGUN-S" | "MGUN-SW" | "MGUN-W" | "MGUN-NW"
     )

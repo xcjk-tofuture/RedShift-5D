@@ -156,6 +156,116 @@ impl ProcessedRulesLayers {
         self.native_type_construction_trace.registry_state()
     }
 
+    /// Experimental save-conversion helper: align a saved Rules registry's
+    /// Ares mode (`reads_ares_way`) with the currently open game (`target_ares`),
+    /// initializing stock-compatible Ares extensions (or stripping Ares-only
+    /// extensions when converting down) and validating the resulting state.
+    pub fn convert_ares_mode_experimental(&mut self, target_ares: bool) -> Result<bool, RulesError> {
+        if self.native_registry_state().reads_ares_way == target_ares {
+            return Ok(false);
+        }
+        let _ares_way = crate::rules::ares_switch::read_ares_way(target_ares);
+        let ini = &self.ini;
+        let registry = &mut self.native_type_construction_trace.registry_state;
+        if target_ares {
+            registry.reads_ares_way = true;
+            let mut armors = ArmorCatalog::default();
+            armors.read_pass(ini);
+            let side_types = super::SideRegisteredTypes::collect(&registry.families);
+            let mut prereqs = GenericPrerequisites::default();
+            prereqs.apply_pass(
+                ini,
+                |name| {
+                    registry
+                        .families
+                        .get(&RulesTypeFamily::Building)?
+                        .iter()
+                        .position(|m| m.native_stored_id.eq_ignore_ascii_case(name))
+                        .and_then(|i| i32::try_from(i).ok())
+                },
+                |name| {
+                    registry.techno_type_order.iter().find_map(|&(family, index)| {
+                        let member = &registry.families[&family][index];
+                        member.native_stored_id.eq_ignore_ascii_case(name).then(|| {
+                            (
+                                family.object_category().expect("live TechnoType"),
+                                member.native_stored_id.clone(),
+                            )
+                        })
+                    })
+                },
+            );
+            registry.ares_prerequisites = Some(prereqs);
+            for (&family, members) in &mut registry.families {
+                if family == RulesTypeFamily::Warhead {
+                    for member in members.iter_mut() {
+                        let mut verses = crate::rules::ares_armor::AresWarheadVerses::default();
+                        verses.read_pass(Some(&member.body), &armors);
+                        member.ares_verses = Some(verses);
+                    }
+                }
+                if family.object_category().is_some() {
+                    for member in members.iter_mut() {
+                        if member.factory_owners.is_none() {
+                            member.factory_owners = Some(super::AresFactoryOwners::default());
+                        }
+                    }
+                }
+                if family == RulesTypeFamily::Building {
+                    for member in members.iter_mut() {
+                        if member.explicit_factory.is_none() {
+                            member.explicit_factory = Some(super::AresExplicitFactory::default());
+                        }
+                    }
+                }
+                if family == RulesTypeFamily::Side {
+                    for (idx, member) in members.iter_mut().enumerate() {
+                        let mut side = super::AresSideState::default();
+                        side.initialize_defaults(&member.native_stored_id, idx as i32, &side_types);
+                        side.phase = 2;
+                        member.ares_side = Some(side);
+                    }
+                }
+            }
+            registry.ares_armors = Some(armors);
+        } else {
+            registry.reads_ares_way = false;
+            registry.ares_armors = None;
+            registry.ares_prerequisites = None;
+            for members in registry.families.values_mut() {
+                for member in members.iter_mut() {
+                    member.ares_verses = None;
+                    member.factory_owners = None;
+                    member.explicit_factory = None;
+                    member.ares_side = None;
+                    member.super_weapon_building_requirements = None;
+                    member.generic_super_weapon_warhead = None;
+                    member.unit_delivery = None;
+                    if member.armor_id.index() >= 11 {
+                        member.armor_id = crate::rules::armor::ArmorId::NONE;
+                    }
+                    if matches!(
+                        member.building_foundation,
+                        crate::rules::foundation::Foundation::Custom(_)
+                            | crate::rules::foundation::Foundation::InvalidCustom
+                    ) {
+                        member.building_foundation = crate::rules::foundation::Foundation::default();
+                    }
+                    member.weapon_slots.extra_base.clear();
+                    member.weapon_slots.extra_elite.clear();
+                    member
+                        .prerequisite
+                        .retain(|p| !matches!(p, crate::rules::prerequisite::Prerequisite::GenericGroup(_)));
+                    member
+                        .prerequisite_override
+                        .retain(|p| !matches!(p, crate::rules::prerequisite::Prerequisite::GenericGroup(_)));
+                }
+            }
+        }
+        self.validate_saved_state()?;
+        Ok(true)
+    }
+
     /// Restore the inherited image calls of Terrain, Bullet and TechnoTypes
     /// from their retained fields. RulesLoad675210 never replays ReadINI.
     /// Call once on the incoming owned payload, after its saved digest passes.

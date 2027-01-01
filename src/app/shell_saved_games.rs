@@ -95,6 +95,9 @@ impl App {
                 }
             }
             SavedSeedPromptPurpose::Saved => Self::close_saved_game_browser(state),
+            SavedSeedPromptPurpose::ConfirmConvert { file_name } if affirmative => {
+                crate::app::persistence::commands::request_saved_game_conversion(state, file_name);
+            }
             SavedSeedPromptPurpose::Overwrite {
                 file_name,
                 description,
@@ -172,7 +175,13 @@ impl App {
                 }
             }
             SavedSeedOutcome::Convert(path) => {
-                crate::app::persistence::commands::request_saved_game_conversion(state, path);
+                let body = crate::i18n::tr("VERA:ConvertSaveConfirmText").replace("\\n", "\n");
+                Self::show_saved_game_prompt(
+                    state,
+                    SavedSeedPromptPurpose::ConfirmConvert { file_name: path },
+                    body,
+                    true,
+                );
             }
             SavedSeedOutcome::Delete(file_name) => {
                 let prefix = state.csf_label("TXT_DELETE_FILE_QUERY", "Delete this file?");

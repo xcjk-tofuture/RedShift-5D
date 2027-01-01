@@ -64,6 +64,7 @@ pub struct McPostProcessor {
     format: wgpu::TextureFormat,
     bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    depth_sampler: wgpu::Sampler,
     ubo_extract: wgpu::Buffer,
     ubo_blur_h: wgpu::Buffer,
     ubo_blur_v: wgpu::Buffer,
@@ -143,6 +144,12 @@ impl McPostProcessor {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
+                    count: None,
+                },
             ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -185,6 +192,14 @@ impl McPostProcessor {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let depth_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("mc_post_depth_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
         let make_ubo = |label| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -197,6 +212,7 @@ impl McPostProcessor {
             format,
             bgl,
             sampler,
+            depth_sampler,
             ubo_extract: make_ubo("mc_post_ubo_extract"),
             ubo_blur_h: make_ubo("mc_post_ubo_blur_h"),
             ubo_blur_v: make_ubo("mc_post_ubo_blur_v"),
@@ -342,6 +358,10 @@ impl McPostProcessor {
                             binding: 5,
                             resource: wgpu::BindingResource::TextureView(&vm_depth_view),
                         },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: wgpu::BindingResource::Sampler(&self.depth_sampler),
+                        },
                     ],
                 })
             };
@@ -461,6 +481,7 @@ impl McPostProcessor {
         theater: f32,
         is_first_person: bool,
         pack: &McShaderpackConfig,
+        user_lighting: &crate::render::mc_shaderpack::UserLightingConfig,
     ) {
         let Some(t) = self.targets.as_ref() else {
             return;
@@ -522,11 +543,18 @@ impl McPostProcessor {
             0.0
         };
         let is_srgb = if self.format.is_srgb() { 1.0 } else { 0.0 };
-        let ssao_str = match pack.profile {
-            crate::render::mc_shaderpack::McQualityProfile::Low => 0.0,
+        let base_ssao = match pack.profile {
+            crate::render::mc_shaderpack::McQualityProfile::Low => 0.28,
             crate::render::mc_shaderpack::McQualityProfile::Medium => 0.48,
             crate::render::mc_shaderpack::McQualityProfile::High => 0.80,
             crate::render::mc_shaderpack::McQualityProfile::Ultra => 1.00,
+        };
+        let ssao_str = if pack.profile == crate::render::mc_shaderpack::McQualityProfile::Low
+            && (user_lighting.ssao_scale - 1.0).abs() < 0.01
+        {
+            0.0
+        } else {
+            (base_ssao * user_lighting.ssao_scale).clamp(0.0, 1.50)
         };
         let base = McPostUniform {
             screen_info: [1.0 / t.width as f32, 1.0 / t.height as f32, is_srgb, pack.tonemap.as_f32()],
@@ -535,7 +563,7 @@ impl McPostProcessor {
                 if pack.bloom_enabled { pack.bloom_strength } else { 0.0 },
                 pack.bloom_threshold,
                 pack.bloom_radius,
-                1.0,
+                if user_lighting.fxaa_enabled { 1.0 } else { 0.0 },
             ],
             sun: [
                 sun_uv[0],
@@ -560,7 +588,7 @@ impl McPostProcessor {
             fps_lens: [
                 if is_first_person { pack.motion_blur_strength } else { 0.0 },
                 if is_first_person { pack.dof_strength } else { 0.0 },
-                0.0,
+                user_lighting.gamma.clamp(0.5, 2.0),
                 if is_first_person { 1.0 } else { 0.0 },
             ],
         };

@@ -48,6 +48,10 @@ pub enum SavedSeedPromptPurpose<I = SavedSeedFile> {
     EmptyDescription,
     /// Acknowledge an operation failure without changing the selected row.
     Error,
+    /// Confirm experimental one-click upgrade of a lower-version save.
+    ConfirmConvert {
+        file_name: I,
+    },
     Overwrite {
         file_name: I,
         description: SeedDescription,

@@ -568,7 +568,20 @@ pub(crate) fn unit_visitor<'a>(
     );
     let tactical_rect: [u32; 4] = crate::app::input::camera::tactical_viewport_px(state).into();
     let admission = if fps_pip {
-        super::helpers::TacticalAdmission::of([cam_x, cam_y], tactical_rect, z)
+        let rw_u = state.render_width().max(1);
+        let rh_u = state.render_height().max(1);
+        let (sc_w, sc_h) = state.match_state.input.camera_3d.fps_pip_crop_size(rw_u, rh_u);
+        let sc_x = (rw_u - sc_w) / 2;
+        let sc_y = (rh_u - sc_h) / 2;
+        // Tighten 2D voxel unit admission to the scissored PiP crop (+96px border pad)
+        // so off-PiP vehicles across huge 180x180 maps never run 2D voxel rasterization.
+        let pad = 96_u32;
+        let left = sc_x.saturating_sub(pad);
+        let top = sc_y.saturating_sub(pad);
+        let right = (sc_x + sc_w + pad).min(rw_u);
+        let bottom = (sc_y + sc_h + pad).min(rh_u);
+        let pip_rect = [left, top, right.saturating_sub(left), bottom.saturating_sub(top)];
+        super::helpers::TacticalAdmission::of([cam_x, cam_y], pip_rect, z)
     } else {
         super::helpers::TacticalAdmission::of_state(state)
     };

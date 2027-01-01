@@ -7,7 +7,7 @@
 > [Game and model rights, credits and removal requests](NOTICE.md#rights)
 
 <p align="center"><strong>Command an army from the tactical map. Step into the fight as one of its soldiers.</strong></p>
-<p align="center">Windows x64　·　1.1.1　·　Single-player / LAN / Internet　·　Rust</p>
+<p align="center">Windows x64　·　1.1.3　·　Single-player / LAN / Internet　·　Rust</p>
 <p align="center"><a href="README.md">简体中文</a>　·　<strong>English</strong>　·　<a href="#start">Quick start</a>　·　<a href="#coop">Multiplayer</a>　·　<a href="#architecture">Architecture</a>　·　<a href="https://github.com/xcjk-tofuture/RedShift-5D-Assets">Models ↗</a></p>
 
 ---
@@ -27,20 +27,27 @@ For example, take control of a tank while a teammate manages the base. Drive aro
 | Standard multiplayer | One human or computer commander per faction | Compete or form alliances, with up to four additional FPS players per faction |
 | Cooperative campaign | One shared command seat | Play on the same side with up to five people. The host chooses the mission, difficulty and control bonuses |
 
+## What’s New in 1.1.3
+
+- **Multi-core 3D rendering & stutter elimination**: Reworked sprite-atlas growth and parallelized 3D rendering passes to keep large 8–30 faction battles smooth.
+- **3D camera & shaderpack ergonomics**: Added **F4** Perspective/Isometric toggle, **LMB+RMB drag-orbit-and-relock** while camera-locked, ultra-high-altitude 3D zoom with adjustable cloud decks, fixed map-border jagged edges, and kept heavy shaders off by default on first F3/F8 entry for lower-end GPUs.
+- **VFX & HUD polish**: Restored Weather Storm overcast atmosphere, calibrated small/large mushroom cloud scales, unified unit status & health bars with a cleaner repair wrench icon, reorganized F3–F8 shortcuts, and added an in-game global **`?`** hotkey reference.
+- **Experimental save-game migration**: Added one-click experimental upgrading of legacy save files to the current version in the load-game screen.
+
 ## TODO
 
 - [x] Add activation effects and ready-state animations to superweapon buildings (all six superweapons implemented; ongoing polish).
-- [ ] Replace lower-quality early faction buildings and unit models, and animate more building interactions (first batch of HD faction buildings replaced; units and animations ongoing).
-- [ ] Improve hit feedback for ranged and melee attacks (ranged muzzle, impact, and water feedback improved; melee and hit feel ongoing).
+- [ ] Implement the **VXLX dual-track HD voxel format** (backward-compatible standard track + 512/1024 brick-streamed LODs) and replace early models.
+- [ ] Overhaul **3D explosion & firelight VFX** driven by retail animation timing profiles (eliminating 2D/3D overlap, multi-cluster blackbody fireballs, heat haze, and scorch decals).
 - [ ] Make the AI assistant respond and coordinate more like a human teammate. Training is ongoing.
-- [ ] Explore collaborations with other large mods and improve compatibility.
+- [ ] Explore collaborations with other large mods and expand `RealEarthMaps` real-world map support.
 
 <a id="start"></a>
 ## Quick start
 
 ### If you have a Windows test build
 
-1. The all-in-one package (`RedShift-5D-1.1.1-win64-full.zip`) bundles the client, 3D assets and starter shaderpacks; for the client-only package (`RedShift-5D-1.1.1-win64-player.zip`), extract it to its own folder and keep `languages`, `config.toml` and the license files alongside the executable.
+1. The all-in-one package (`RedShift-5D-1.1.3-win64-full.zip`) bundles the client, 3D assets and starter shaderpacks; for the client-only package (`RedShift-5D-1.1.3-win64-player.zip`), extract it to its own folder and keep `languages`, `config.toml` and the license files alongside the executable.
 2. Edit `config.toml`. Point `ra2_dir` at the directory containing `ra2.mix` and `ra2md.mix`. If you have a 3D pack, set `assets_3d_dir` to the **parent** of `assets_3d` and `assets_3d_parts`. Relative paths resolve from the configuration file.
 3. Run `RedShift-5D.exe` and start a skirmish. Try **F3** to change views, **V** to take direct control, and **F8** to configure 3D shaderpacks (Beta).
 
@@ -61,16 +68,17 @@ You can omit `assets_3d_dir` if you have no external models. New Windows setting
 
 | Context | Key | Action |
 | --- | --- | --- |
-| Battlefield | **F3** / **F5** | Switch 2D and 3D views / switch first and third person |
+| View modes | **F3** / **F4** | Switch 2D and 3D views / toggle Perspective vs. Isometric (1st vs. 3rd person while piloting) |
+| Shaders & style | **F5** / **F8** | Cycle 3D render style (`Shift+F5` cycle shaderpack) / open 3D shader & display panel (`Shift+F8` cycle pack) |
+| Display toggles | **F6** / **F7** | Toggle 3D fog of war (solo/observer) / toggle 3D damage popups (also inside F8 panel) |
 | Unit control | **V** / **E** or middle mouse | Take or release control / switch unit (including 3rd-person control of armed defense structures) |
-| 3D shaders (Beta) | **F8** | Import and switch Minecraft shaderpacks, quality profiles, time of day and weather |
 | Pilot settings | **ESC** | Choose among 5 vehicle control modes, camera sensitivity and saved profiles |
-| 3D camera | **~** above Tab | Toggle camera lock and cursor release |
+| 3D camera | **~** above Tab | Toggle camera lock and cursor release (hold LMB+RMB drag while locked to orbit and relock) |
 | Ghost view | **Space** / **C** | Rise / descend |
 | Driving | **W S** / **A D** | Hold W to turn and drive toward the reticle, S to reverse along the hull / steer manually |
 | Combat | **Left mouse** | Fire. Fixed guns turn the hull toward the target. Manual steering takes priority |
 | Unit actions | **F** / **G** / **R** | Interact, deploy or use a context-specific action |
-| Unit help | **?** or **/** | Show or hide instructions for the current unit |
+| In-game help | **?** / **/** or top-right **[ ? ]** | Global 3D/FPS controls manual when not piloting; current unit ability card while piloting |
 
 The Boomer picks torpedoes or cruise missiles by target. The Chrono Commando can plant C4 at an enemy building. Deploying an MCV hands control back to the commander. Press **?** for details while piloting a unit.
 

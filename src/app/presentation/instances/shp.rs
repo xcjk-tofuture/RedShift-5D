@@ -109,18 +109,19 @@ pub(crate) fn shp_inputs<'a>(
     let runtime = state.match_state.sim_runtime.presentation()?;
     let presentation = &state.match_state.match_presentation;
     let is_3d = state.match_state.input.camera_3d.enabled;
-    let camera = if is_3d {
-        [-32_768.0, -32_768.0]
+    let rect_3d = is_3d.then(|| super::helpers::viewport_3d_iso_rect(state));
+    let camera = if let Some([x, y, _, _]) = rect_3d {
+        [x, y]
     } else {
         [
             state.match_state.input.camera_x,
             state.match_state.input.camera_y,
         ]
     };
-    let building_viewport = if is_3d {
+    let building_viewport = if let Some([x, y, w, h]) = rect_3d {
         crate::app::presentation::target_lines::TacticalViewport {
-            camera: [-32_768, -32_768],
-            clip: [0, 0, 65_536, 65_536],
+            camera: [x.floor() as i32, y.floor() as i32],
+            clip: [0, 0, w.ceil() as i32, h.ceil() as i32],
         }
     } else {
         crate::app::presentation::render::tactical_world_view(state)
@@ -135,8 +136,8 @@ pub(crate) fn shp_inputs<'a>(
         zshape_skips: &presentation.zshape_skips,
         depth_tested_images: super::units::DepthTestedImages::of(state),
         camera,
-        render_size: if is_3d {
-            [65_536, 65_536]
+        render_size: if let Some([_, _, w, h]) = rect_3d {
+            [w.ceil() as u32, h.ceil() as u32]
         } else {
             [state.render_width(), state.render_height()]
         },
@@ -2039,7 +2040,7 @@ pub(crate) fn build_building_anim_instances(
     };
     let axis = depth_axis(state);
     let viewport = if state.match_state.input.camera_3d.enabled {
-        [-32_768.0, -32_768.0, 65_536.0, 65_536.0]
+        super::helpers::viewport_3d_iso_rect(state)
     } else {
         let zoom = state.match_state.input.zoom_level;
         [

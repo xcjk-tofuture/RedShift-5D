@@ -2208,6 +2208,175 @@ fn dreadnought_3star_elite_preserves_dmislewh_and_splashes_3_cells() {
     );
 }
 
+#[test]
+fn fps_direct_drive_and_walk_unit_crate_pickup_spawns_vehicle_instead_of_money_fallback() {
+    use crate::rules::powerups::POWERUP_UNIT;
+    use crate::sim::occupancy::VEHICLE_OCCUPATION_BIT;
+
+    const CRATE_RULES: &str = r#"
+[General]
+CrateFreeUnit=CrateFreeUnit
+
+[CrateRules]
+CrateImg=CRATE
+WoodCrateImg=CRATE
+
+[OverlayTypes]
+0=CRATE
+
+[CRATE]
+Crate=yes
+Image=CRATE
+
+[VehicleTypes]
+0=MTNK
+1=HTNK
+
+[InfantryTypes]
+0=E1
+
+[MTNK]
+Strength=300
+Speed=10
+SpeedType=Track
+MovementZone=Normal
+CrateGoodie=yes
+Locomotor={4A582741-9839-11d1-B709-00A024DDAFD1}
+
+[HTNK]
+Strength=400
+Speed=8
+SpeedType=Track
+MovementZone=Normal
+CrateGoodie=yes
+Locomotor={4A582741-9839-11d1-B709-00A024DDAFD1}
+
+[E1]
+Strength=100
+Speed=8
+SpeedType=Foot
+MovementZone=Infantry
+Locomotor={4A582744-9839-11d1-B709-00A024DDAFD1}
+"#;
+
+    for (actor_kind, is_vehicle) in [("MTNK", true), ("E1", false)] {
+        let (mut sim, rules, registry) =
+            crate::sim::world::entry_test_fixture::fixture_with_rules(CRATE_RULES);
+        let owner = sim.interner.intern("Americans");
+        sim.houses.register(crate::sim::house_state::HouseState::new(
+            owner, 0, None, true, 0, 10,
+        ));
+        sim.session.set_game_mode(
+            crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(true),
+        );
+        sim.session.game_options_mut_for_test().crates = false;
+
+        let start = (10u16, 12u16);
+        let crate_cell = (12u16, 12u16);
+        let actor = sim
+            .spawn_object_with_overlay_registry(
+                actor_kind,
+                "Americans",
+                start.0,
+                start.1,
+                0,
+                &rules,
+                &registry,
+            )
+            .expect("spawn FPS actor");
+        let crate_oid = registry.id_for_name("CRATE").expect("CRATE overlay id");
+        sim.overlay_grid
+            .as_mut()
+            .expect("overlay grid")
+            .place_overlay(crate_cell.0, crate_cell.1, crate_oid, POWERUP_UNIT as u8);
+        *sim.crate_authority_mut_for_test().slot_mut_for_test(0) = crate::sim::crates::CrateSlot {
+            start_frame: 50,
+            aux: 777,
+            duration: 100,
+            cell_x: crate_cell.0 as i16,
+            cell_y: crate_cell.1 as i16,
+        };
+
+        sim.substrate
+            .entities
+            .get_mut(actor)
+            .expect("actor")
+            .body_facing
+            .snap(0x4000, 0);
+        sim.set_fps_controlled_entity(Some(actor));
+        sim.set_fps_direct_move(Some((1.0, 0.0, 0x4000)));
+        let mut effects = FrameEffects::default();
+        for _ in 0..80 {
+            sim.step_fps_direct_control_with_effects(Some(&rules), Some(&registry), &mut effects);
+            let consumed = sim
+                .overlay_grid()
+                .and_then(|g| g.cell(crate_cell.0, crate_cell.1).overlay_id)
+                .is_none();
+            if consumed {
+                break;
+            }
+        }
+
+        assert_eq!(
+            sim.overlay_grid()
+                .and_then(|g| g.cell(crate_cell.0, crate_cell.1).overlay_id),
+            None,
+            "{actor_kind}: FPS actor must reach and pick up the crate"
+        );
+        // Old start cell must NOT retain stale raw occupation bits after FPS movement.
+        assert_eq!(
+            sim.substrate.raw_cell_occupation.ground_bits(start.0, start.1),
+            0,
+            "{actor_kind}: start cell raw occupation bit must be cleared after moving away"
+        );
+        let actor_bits = sim
+            .substrate
+            .raw_cell_occupation
+            .ground_bits(crate_cell.0, crate_cell.1);
+        if is_vehicle {
+            assert_ne!(
+                actor_bits & VEHICLE_OCCUPATION_BIT,
+                0,
+                "FPS vehicle must mark raw VEHICLE_OCCUPATION_BIT on its new cell"
+            );
+        } else {
+            assert_ne!(
+                actor_bits & 0x1F,
+                0,
+                "FPS infantry must mark raw infantry sub-cell bit on its new cell"
+            );
+        }
+
+        let spawned: Vec<_> = sim
+            .substrate
+            .entities
+            .values()
+            .filter(|e| {
+                e.stable_id() != actor
+                    && e.category() == EntityCategory::Unit
+                    && e.lifecycle.object_alive()
+                    && !e.lifecycle.in_limbo()
+            })
+            .collect();
+        assert_eq!(
+            spawned.len(),
+            1,
+            "{actor_kind}: unit crate picked up in FPS mode must spawn a live vehicle instead of falling back to money"
+        );
+        let free = spawned[0];
+        let free_cell = (free.position.rx(), free.position.ry());
+        assert_ne!(
+            free_cell, crate_cell,
+            "{actor_kind}: spawned crate unit must land on a nearby free cell rather than overlapping the FPS actor"
+        );
+        assert_eq!(
+            free_cell.0.abs_diff(crate_cell.0).max(free_cell.1.abs_diff(crate_cell.1)),
+            1,
+            "{actor_kind}: spawned crate unit should land on the first ring next to the crate ({free_cell:?})"
+        );
+    }
+}
+
 
 
 

@@ -129,7 +129,10 @@ pub(crate) struct ControlAuthority {
     /// Per-source primary-House scope overrides committed at deterministic
     /// frame `F` boundaries (e.g. mid-join FPS `UnitsOnly`, yielded RTS ->
     /// `UnitsOnly` / `None`, reclaimed RTS -> cleared back to `OwnFull`).
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::sim::snapshot::migration::deserialize_omitting_mid_join_field"
+    )]
     primary_scope_overrides: BTreeMap<i8, ControlScope>,
 }
 

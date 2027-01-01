@@ -981,6 +981,10 @@ impl Simulation {
         frame_effects: &mut FrameEffects<'_>,
     ) {
         let c4 = self.interner.intern(&rules.bridge_warheads.c4_name);
+        let own_bulk_defer = self.bulk_nav_defer.is_none();
+        if own_bulk_defer {
+            self.bulk_nav_defer = Some(Vec::new());
+        }
         //All four bodies re-read the current slot/count after ReceiveDamage.
         //The last-pointer guard advances an unchanged slot; immediate removal
         //exposes its successor at that same ordinal. Do not snapshot/sort IDs.
@@ -1032,6 +1036,13 @@ impl Simulation {
             BLOWUP_TRACE.with(|trace| trace.borrow_mut().push(event));
             self.commit_direct_damage_receiver(rules, registry, event, frame_effects);
             last = Some(id);
+        }
+        if own_bulk_defer
+            && let Some(mut merged) = self.bulk_nav_defer.take()
+        {
+            merged.sort_unstable();
+            merged.dedup();
+            self.finish_terrain_navigation_changes(rules, &merged);
         }
     }
 

@@ -1496,12 +1496,33 @@ impl ApplicationHandler for App {
                                     crate::app::input::camera_3d::toggle_3d_mode(state);
                                     return;
                                 }
-                                KeyCode::F4 => {
-                                    crate::app::input::camera_3d::toggle_3d_fog(state);
+                                KeyCode::F4 if state.match_state.input.camera_3d.enabled => {
+                                    if state.match_state.input.camera_3d.fps_active {
+                                        crate::app::input::camera_3d::toggle_fps_third_person(state);
+                                    } else {
+                                        crate::app::input::camera_3d::toggle_3d_projection(state);
+                                    }
+                                    return;
+                                }
+                                KeyCode::F5 if state.match_state.input.camera_3d.enabled => {
+                                    crate::app::input::camera_3d::cycle_render_style_3d(state);
                                     return;
                                 }
                                 KeyCode::F6 => {
+                                    crate::app::input::camera_3d::toggle_3d_fog(state);
+                                    return;
+                                }
+                                KeyCode::F7 => {
                                     crate::app::input::camera_3d::toggle_damage_popups(state);
+                                    return;
+                                }
+                                KeyCode::F8 if state.match_state.input.camera_3d.enabled => {
+                                    crate::app::input::camera_3d::toggle_mc_shader_ui(state);
+                                    return;
+                                }
+                                KeyCode::Slash => {
+                                    state.match_state.input.camera_3d.toggle_unit_help(true, false);
+                                    state.platform.window.request_redraw();
                                     return;
                                 }
                                 KeyCode::KeyV => {
@@ -1518,10 +1539,6 @@ impl ApplicationHandler for App {
                                 }
                                 KeyCode::KeyG if state.match_state.input.camera_3d.fps_active => {
                                     crate::app::input::camera_3d::handle_fps_deploy(state);
-                                    return;
-                                }
-                                KeyCode::F5 if state.match_state.input.camera_3d.fps_active => {
-                                    crate::app::input::camera_3d::toggle_fps_third_person(state);
                                     return;
                                 }
                                 _ => {}
@@ -1585,6 +1602,9 @@ impl ApplicationHandler for App {
                 WindowEvent::CursorMoved { position, .. } => {
                     state.set_cursor_from_window(position.x as f32, position.y as f32);
                     if watching {
+                        if crate::app::presentation::mc_shader_ui::handle_cursor_moved(state) {
+                            return;
+                        }
                         crate::app::input::camera_3d::handle_cursor_moved(state);
                     }
                     return;
@@ -1594,6 +1614,20 @@ impl ApplicationHandler for App {
                     button,
                     ..
                 } if watching => {
+                    if crate::app::presentation::mc_shader_ui::handle_mouse(
+                        state,
+                        *button,
+                        button_state.is_pressed(),
+                    ) {
+                        return;
+                    }
+                    if crate::app::presentation::unit_help::handle_mouse(
+                        state,
+                        *button,
+                        button_state.is_pressed(),
+                    ) {
+                        return;
+                    }
                     if crate::app::input::camera_3d::handle_fps_mouse_button(
                         state,
                         *button,
@@ -1622,6 +1656,9 @@ impl ApplicationHandler for App {
                             (position.y as f32 / 30.0).clamp(-3.0, 3.0)
                         }
                     };
+                    if watching && crate::app::presentation::mc_shader_ui::handle_wheel(state, lines) {
+                        return;
+                    }
                     if watching && crate::app::input::camera_3d::handle_mouse_wheel(state, lines) {
                         return;
                     }

@@ -39,6 +39,34 @@ pub struct TileUV {
     pub draw_offset: [f32; 2],
 }
 
+/// Immutable CPU-side tile lookup tables shared between 2D rendering and
+/// background 3D terrain mesh rebuilds via `Arc`.
+#[derive(Default)]
+pub(crate) struct TileAtlasLookup {
+    uv_map: LookupMap<TileKey, TileUV>,
+    relief: LookupMap<TileKey, [u8; 60]>,
+    reef_heights: LookupMap<TileKey, [u8; 25]>,
+    boulder_heights: LookupMap<TileKey, ([u8; 49], u8)>,
+}
+
+impl TileAtlasLookup {
+    pub(crate) fn relief(&self, key: TileKey) -> Option<&[u8; 60]> {
+        self.relief.get(&key)
+    }
+
+    pub(crate) fn reef_heights(&self, key: TileKey) -> Option<&[u8; 25]> {
+        self.reef_heights.get(&key)
+    }
+
+    pub(crate) fn boulder_heights(&self, key: TileKey) -> Option<&([u8; 49], u8)> {
+        self.boulder_heights.get(&key)
+    }
+
+    pub(crate) fn get_uv(&self, key: TileKey) -> Option<TileUV> {
+        self.uv_map.get(&key).copied()
+    }
+}
+
 /// A GPU texture atlas containing all terrain tiles for the current map.
 ///
 /// Created once at map load time. The batch renderer uses `get_uv()` to
@@ -52,15 +80,8 @@ pub struct TileAtlas {
     /// Pre-built bind group for the Z-depth pipeline (color + sampler + R8 depth).
     /// Used by `draw_with_buffer_zdepth()` in the render pass.
     pub zdepth_bind_group: wgpu::BindGroup,
-    /// Tile key → UV rectangle + rendering metadata. Lookup-only: the
-    /// terrain instance build reads it for every visible cell each draw.
-    uv_map: LookupMap<TileKey, TileUV>,
-    // Only tiles with actual coverage above the upper diamond edges need a profile.
-    relief: LookupMap<TileKey, [u8; 60]>,
-    // 5x5 dry-rock elevation mask (0..255) for mixed water+rock tiles (sea reefs & rocky islets).
-    reef_heights: LookupMap<TileKey, [u8; 25]>,
-    // 7x7 extruded boulder elevation mask (0..255) + peak scale for dry-land rocks & monoliths.
-    boulder_heights: LookupMap<TileKey, ([u8; 49], u8)>,
+    /// Shared immutable CPU lookup tables (UVs, cliff relief, reefs, boulders).
+    lookup: std::sync::Arc<TileAtlasLookup>,
 }
 
 fn is_tmp_water_pixel(r: u8, g: u8, b: u8, a: u8) -> bool {
@@ -359,26 +380,34 @@ fn tmp_relief(tile: &TileImage) -> Option<[u8; 60]> {
 }
 
 impl TileAtlas {
+    pub(crate) fn lookup(&self) -> &TileAtlasLookup {
+        &self.lookup
+    }
+
+    pub(crate) fn lookup_arc(&self) -> std::sync::Arc<TileAtlasLookup> {
+        std::sync::Arc::clone(&self.lookup)
+    }
+
     pub(crate) fn relief(&self, key: TileKey) -> Option<&[u8; 60]> {
-        self.relief.get(&key)
+        self.lookup.relief(key)
     }
 
     pub(crate) fn reef_heights(&self, key: TileKey) -> Option<&[u8; 25]> {
-        self.reef_heights.get(&key)
+        self.lookup.reef_heights(key)
     }
 
     pub(crate) fn boulder_heights(&self, key: TileKey) -> Option<&([u8; 49], u8)> {
-        self.boulder_heights.get(&key)
+        self.lookup.boulder_heights(key)
     }
 
     /// Look up UV and rendering data for a tile. Returns None if not in the atlas.
     pub fn get_uv(&self, key: TileKey) -> Option<TileUV> {
-        self.uv_map.get(&key).copied()
+        self.lookup.get_uv(key)
     }
 
     /// Number of tiles in the atlas.
     pub fn tile_count(&self) -> usize {
-        self.uv_map.len()
+        self.lookup.uv_map.len()
     }
 }
 
@@ -404,10 +433,7 @@ pub fn build_atlas(
             texture,
             depth_texture_view,
             zdepth_bind_group,
-            uv_map: LookupMap::default(),
-            relief: LookupMap::default(),
-            reef_heights: LookupMap::default(),
-            boulder_heights: LookupMap::default(),
+            lookup: std::sync::Arc::new(TileAtlasLookup::default()),
         };
     }
 
@@ -518,10 +544,12 @@ pub fn build_atlas(
         texture,
         depth_texture_view,
         zdepth_bind_group,
-        uv_map,
-        relief,
-        reef_heights,
-        boulder_heights,
+        lookup: std::sync::Arc::new(TileAtlasLookup {
+            uv_map,
+            relief,
+            reef_heights,
+            boulder_heights,
+        }),
     }
 }
 

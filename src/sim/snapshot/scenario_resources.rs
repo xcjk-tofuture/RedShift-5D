@@ -85,6 +85,10 @@ impl SavedScenarioResources {
         &self.processed_rules
     }
 
+    pub fn processed_rules_mut(&mut self) -> &mut ProcessedRulesLayers {
+        &mut self.processed_rules
+    }
+
     /// Native type Load calls mutate only this incoming, move-owned registry.
     /// The app admits the saved digest before reaching this resource phase.
     pub fn restore_object_image_loads(
@@ -96,6 +100,10 @@ impl SavedScenarioResources {
 
     pub fn fixed_art_hash(&self) -> u64 {
         self.fixed_art_hash
+    }
+
+    pub fn set_fixed_art_hash(&mut self, hash: u64) {
+        self.fixed_art_hash = hash;
     }
 
     pub fn scheduler_anim_roots(&self) -> &[String] {

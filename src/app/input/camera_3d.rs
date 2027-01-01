@@ -23,8 +23,8 @@ const DEFAULT_DISTANCE: f32 = 24.0;
 const ORBIT_DRAG_THRESHOLD_PX: f32 = 5.0;
 const MIN_PITCH: f32 = 0.14;
 const MAX_PITCH: f32 = 1.44;
-const MIN_DISTANCE: f32 = 5.0;
-const MAX_DISTANCE: f32 = 135.0;
+const MIN_DISTANCE: f32 = 4.0;
+const MAX_DISTANCE: f32 = 520.0;
 const ORBIT_SENSITIVITY: f32 = 0.0065;
 const PAN_SPEED_CELLS_PER_SEC: f32 = 28.0;
 const YAW_KEY_SPEED_RAD_PER_SEC: f32 = 1.8;
@@ -167,9 +167,9 @@ pub(crate) struct Camera3DState {
     right_press_anchor: Option<[f32; 2]>,
     last_drag_cursor: Option<[f32; 2]>,
     last_step_secs: Option<f64>,
-    /// Whether 3D Shroud / Fog of War concealment is enabled (`F4` toggle).
+    /// Whether 3D Shroud / Fog of War concealment is enabled (`F6` toggle).
     pub(crate) fog_enabled: bool,
-    /// Whether floating 3D enemy damage numbers (`-XX`) are displayed (`F6` toggle).
+    /// Whether floating 3D enemy damage numbers (`-XX`) are displayed (`F7` toggle).
     pub(crate) damage_popups_enabled: bool,
     /// Whether 3D RTS camera movement/rotation is locked (`~` in non-FPS 3D mode),
     /// freezing the viewport and restoring 2D RTS keyboard shortcuts.
@@ -177,6 +177,14 @@ pub(crate) struct Camera3DState {
     /// Constant terrain level captured when locking 3D RTS view (`~`) so 2D XY panning
     /// glides smoothly without vertical jumping or height-feedback oscillation.
     pub(crate) rts_locked_level: f32,
+    /// Whether non-FPS 3D view uses Orthographic/Isometric projection (`F4` toggle; false = Perspective).
+    pub(crate) ortho_projection: bool,
+    /// Track left/right button holds in locked 3D RTS mode so holding LMB+RMB simultaneously
+    /// lets the player drag-orbit to a new angle and keep it locked upon release.
+    left_held_locked: bool,
+    right_held_locked: bool,
+    locked_chord_consumed_left: bool,
+    locked_chord_consumed_right: bool,
     // Standalone 3D FPS mode (`V` key)
     pub(crate) fps_active: bool,
     pub(crate) pilot_tuning: PilotTuning,
@@ -312,6 +320,11 @@ impl Default for Camera3DState {
             damage_popups_enabled: true,
             rts_view_locked: false,
             rts_locked_level: 0.0,
+            ortho_projection: false,
+            left_held_locked: false,
+            right_held_locked: false,
+            locked_chord_consumed_left: false,
+            locked_chord_consumed_right: false,
             fps_active: false,
             pilot_tuning: PilotTuning::default(),
             fps_hud_radar_visible: true,
@@ -604,6 +617,10 @@ impl Camera3DState {
         self.pan_dragging = false;
         self.right_press_anchor = None;
         self.last_drag_cursor = None;
+        self.left_held_locked = false;
+        self.right_held_locked = false;
+        self.locked_chord_consumed_left = false;
+        self.locked_chord_consumed_right = false;
         self.last_fps_look_cursor = None;
         self.fps_ads_held = false;
         self.fps_firing_held = false;
@@ -807,12 +824,20 @@ impl Camera3DState {
         );
         let eye = target + offset;
         let view = Mat4::look_at_rh(eye, target, Vec3::Y);
-        let proj = Mat4::perspective_rh(
-            42.0_f32.to_radians(),
-            aspect.max(0.1),
-            0.35,
-            (self.distance * 4.0 + 220.0).max(260.0),
-        );
+        let aspect = aspect.max(0.1);
+        let proj = if self.ortho_projection {
+            // Match the perspective vertical frustum span at `target` so toggling F4
+            // between Perspective and Orthographic/Isometric keeps identical zoom framing.
+            let half_h = (self.distance * (42.0_f32.to_radians() * 0.5).tan()).max(1.5);
+            let half_w = half_h * aspect;
+            let near = -(self.distance * 1.4 + 120.0);
+            let far = (self.distance * 4.5 + 380.0).max(420.0);
+            Mat4::orthographic_rh(-half_w, half_w, -half_h, half_h, near, far)
+        } else {
+            let near = (self.distance * 0.0028).clamp(0.35, 3.0);
+            let far = (self.distance * 4.5 + 340.0).max(400.0);
+            Mat4::perspective_rh(42.0_f32.to_radians(), aspect, near, far)
+        };
         let right = self.flat_right();
         let up = right.cross((target - eye).normalize_or(Vec3::NEG_Z)).normalize_or(Vec3::Y);
         (eye, right, up, proj * view)
@@ -930,7 +955,7 @@ pub(crate) fn toggle_3d_mode(state: &mut AppState) {
         sync_2d_camera_to_target(state);
         crate::app::input::messages::post_selection_navigation_text(state, "3D 视角");
         log::info!(
-            "3D free-camera enabled at cell ({:.2}, {:.2}), dist={:.1}; right-drag=orbit, right-click=orders, wheel=zoom, WASD/Arrows=pan, Q/E=rotate, Home=reset, F4=fog, F3=2D",
+            "3D free-camera enabled at cell ({:.2}, {:.2}), dist={:.1}; right-drag=orbit, right-click=orders, wheel=zoom, WASD/Arrows=pan, Q/E=rotate, Home=reset, F4=proj/view, F5=style, F6=fog, F7=dmg, F8=shaders, F3=2D",
             state.match_state.input.camera_3d.target_cell[0],
             state.match_state.input.camera_3d.target_cell[1],
             state.match_state.input.camera_3d.distance
@@ -979,9 +1004,6 @@ pub(crate) enum ViewKey {
 
 impl Camera3DState {
     pub(crate) fn toggle_unit_help(&mut self, pressed: bool, repeat: bool) -> bool {
-        if !self.fps_active || self.fps_unit_id.is_none() {
-            return false;
-        }
         if pressed && !repeat {
             self.unit_help_open = !self.unit_help_open;
         }
@@ -1102,7 +1124,7 @@ pub(crate) fn pip_2d_camera_top_left(state: &AppState, sw: f32, sh: f32) -> (f32
     )
 }
 
-/// Toggle 3D Shroud / Fog of War (`F4` key) on or off.
+/// Toggle 3D Shroud / Fog of War (`F6` key) on or off.
 pub(crate) fn toggle_3d_fog(state: &mut AppState) {
     if state.match_state.session_mode().is_network() {
         return;
@@ -1110,12 +1132,12 @@ pub(crate) fn toggle_3d_fog(state: &mut AppState) {
     let cam = &mut state.match_state.input.camera_3d;
     cam.fog_enabled = !cam.fog_enabled;
     let enabled = cam.fog_enabled;
-    let msg = if enabled { "黑雾 开" } else { "黑雾 关" };
+    let msg = if enabled { "黑雾 开 (F6)" } else { "黑雾 关 (F6)" };
     crate::app::input::messages::post_selection_navigation_text(state, msg);
     state.platform.window.request_redraw();
 }
 
-/// Toggle floating 3D enemy hit damage numbers (`F6` key) on or off.
+/// Toggle floating 3D enemy hit damage numbers (`F7` key) on or off.
 pub(crate) fn toggle_damage_popups(state: &mut AppState) {
     let cam = &mut state.match_state.input.camera_3d;
     cam.damage_popups_enabled = !cam.damage_popups_enabled;
@@ -1123,12 +1145,12 @@ pub(crate) fn toggle_damage_popups(state: &mut AppState) {
     if !enabled {
         cam.fps_damage_popups.clear();
     }
-    let msg = if enabled { "伤害数字 开" } else { "伤害数字 关" };
+    let msg = if enabled { "伤害数字 开 (F7)" } else { "伤害数字 关 (F7)" };
     crate::app::input::messages::post_selection_navigation_text(state, msg);
     state.platform.window.request_redraw();
 }
 
-/// Cycle active 3D rendering style (`F7` key) and persist it immediately for next launch.
+/// Cycle active 3D rendering style (`F5` key) and persist it immediately for next launch.
 pub(crate) fn cycle_render_style_3d(state: &mut AppState) {
     let next = state.persistence.options_profile.render_style_3d.next();
     state.persistence.options_profile.render_style_3d = next;
@@ -1145,6 +1167,7 @@ pub(crate) fn toggle_mc_shader_ui(state: &mut AppState) {
     cam.mc_shader_ui_open = !cam.mc_shader_ui_open;
     cam.mc_shader_drag_row = None;
     let open = cam.mc_shader_ui_open;
+    log::info!("MC shader UI toggled: open={open}");
     crate::app::input::cursor::reassert_cursor_confinement(state);
     if open {
         crate::app::input::messages::post_selection_navigation_text(
@@ -1376,13 +1399,10 @@ fn sync_pilot_motion(state:&mut AppState,mv:Option<(f32,f32,u16)>,turn_for_shot:
     }
     state.match_state.input.camera_3d.last_sent_direct_move = mv;
     state.match_state.input.camera_3d.last_sent_turn_for_shot = turn_for_shot;
-    if let Some(rt) = state
+    state
         .match_state
         .sim_runtime
-        .write_sim(crate::app::match_runtime::sim_host::SimWrite::Command)
-    {
-        rt.simulation.set_fps_direct_move(mv);
-    }
+        .set_fps_direct_move_deferred(mv);
 }
 
 fn sync_sim_fps_firing_held(state: &mut AppState, held: bool) {
@@ -1401,13 +1421,10 @@ fn sync_sim_fps_firing_held(state: &mut AppState, held: bool) {
         return;
     }
     state.match_state.input.camera_3d.last_sent_firing_held = Some(held);
-    if let Some(rt) = state
+    state
         .match_state
         .sim_runtime
-        .write_sim(crate::app::match_runtime::sim_host::SimWrite::Command)
-    {
-        rt.simulation.set_fps_firing_held(held);
-    }
+        .set_fps_firing_held_deferred(held);
 }
 
 fn find_nearest_fps_unit(
@@ -1502,7 +1519,7 @@ pub(crate) fn start_network_camera(state: &mut AppState) {
         cam.fps_free_cursor_look = true;
         cam.clear_drag();
         crate::app::input::cursor::reassert_cursor_confinement(state);
-        "FPS 席 · V 接管或脱离，E / 中键换人，~ 锁定视角，F3 地图，F5 人称。"
+        "FPS 席 · V 接管或脱离，E / 中键换人，~ 锁定视角，F3 地图，F4 人称。"
     } else {
         "联机协作 · RTS 运营席。金色标记表示由 FPS 队友操控的英雄。"
     };
@@ -1754,7 +1771,7 @@ pub(crate) fn possess_fps_unit(
                 format!("已接管 [{type_name}]")
             }
         } else {
-            format!("实时观战跟随 [{type_name}]（AI 自动作战中，E 切单位 / F5 或右键切视角）")
+            format!("实时观战跟随 [{type_name}]（AI 自动作战中，E 切单位 / F4 或右键切视角）")
         };
         crate::app::input::messages::post_selection_navigation_text(state, &msg);
     }
@@ -3517,7 +3534,7 @@ pub(crate) fn handle_fps_deploy(state: &mut AppState) -> bool {
                         .rules
                         .object(rt.simulation.interner().resolve(e.type_ref()))?;
                     Some(
-                        e.category() == EntityCategory::Unit
+                        matches!(e.category(), EntityCategory::Unit | EntityCategory::Aircraft)
                             && obj.passengers > 0
                             && !obj.is_simple_deployer,
                     )
@@ -3554,10 +3571,15 @@ fn apply_fps_interact_result(
     }
     // Give drivers feedback even if a missed pickup produced no tracer.
     let cam = &state.match_state.input.camera_3d;
-    if (cam.fps_unit_is_transport
-        || matches!(cam.fps_unit_type_upper.as_str(),
-            "SPY" | "ENGINEER" | "SENGINEER" | "YENGINEER" | "ENGI"))
-        && let Some(message) = result.message.as_deref()
+    if let Some(message) = result.message.as_deref()
+        && (cam.fps_unit_is_transport
+            || matches!(
+                cam.fps_unit_type_upper.as_str(),
+                "SPY" | "ENGINEER" | "SENGINEER" | "YENGINEER" | "ENGI"
+            )
+            || message.contains("载具")
+            || message.contains("登车")
+            || message.contains("装载"))
     {
         crate::app::input::messages::post_selection_navigation_text(state, message);
     }
@@ -3757,6 +3779,22 @@ fn fps_chrono_deploy_to_aim(state: &mut AppState, unit_id: u64) -> bool {
 }
 
 /// Toggle 3D RTS camera view and hotkey lock (~ in non-FPS 3D mode).
+/// Toggle between Perspective and Orthographic/Isometric projection in non-FPS 3D mode (`F4`).
+pub(crate) fn toggle_3d_projection(state: &mut AppState) {
+    let cam = &mut state.match_state.input.camera_3d;
+    if !cam.enabled || cam.fps_active {
+        return;
+    }
+    cam.ortho_projection = !cam.ortho_projection;
+    let msg = if cam.ortho_projection {
+        "3D 视角：等距正交 (F4 切回透视)"
+    } else {
+        "3D 视角：透视模式 (F4 切换等距)"
+    };
+    crate::app::input::messages::post_selection_navigation_text(state, msg);
+    state.platform.window.request_redraw();
+}
+
 pub(crate) fn toggle_rts_view_lock(state: &mut AppState) {
     let state_ref = state;
     let locked_level = {
@@ -3788,7 +3826,11 @@ pub(crate) fn toggle_rts_view_lock(state: &mut AppState) {
         crate::app::input::camera::center_camera_on_lepton_point(state_ref, lx, ly, lz);
         sync_locked_target_from_2d_camera(state_ref);
     }
-    let msg = if locked { "视角锁定" } else { "视角自由" };
+    let msg = if locked {
+        "视角锁定 (左右键同按拖动可调角度)"
+    } else {
+        "视角自由"
+    };
     crate::app::input::messages::post_selection_navigation_text(state_ref, msg);
     state_ref.platform.window.request_redraw();
 }
@@ -3806,27 +3848,80 @@ pub(crate) fn handle_mouse_button(
     if !state.match_state.input.camera_3d.fps_active
         && state.match_state.input.camera_3d.rts_view_locked
     {
-        if button == MouseButton::Right {
-            let over_battlefield = crate::app::input::camera::cursor_over_battlefield(state);
-            let cursor = [
-                state.match_state.input.cursor_x,
-                state.match_state.input.cursor_y,
-            ];
+        let over_battlefield = crate::app::input::camera::cursor_over_battlefield(state);
+        let cursor = [
+            state.match_state.input.cursor_x,
+            state.match_state.input.cursor_y,
+        ];
+        if button == MouseButton::Left {
             let cam = &mut state.match_state.input.camera_3d;
             if pressed {
                 if over_battlefield {
+                    cam.left_held_locked = true;
+                    if cam.right_held_locked {
+                        // LMB+RMB chord in locked mode: orbit freely and keep new angle locked on release.
+                        cam.orbit_dragging = true;
+                        cam.pan_dragging = false;
+                        cam.right_press_anchor = None;
+                        cam.last_drag_cursor = Some(cursor);
+                        cam.locked_chord_consumed_left = true;
+                        cam.locked_chord_consumed_right = true;
+                        state.match_state.input.tactical_mouse.cancel_mouse_drag();
+                        state.match_state.input.tactical_mouse.release();
+                        return true;
+                    }
+                }
+                return false;
+            }
+            cam.left_held_locked = false;
+            let was_chord = cam.locked_chord_consumed_left || cam.orbit_dragging;
+            cam.locked_chord_consumed_left = false;
+            if cam.orbit_dragging {
+                cam.orbit_dragging = false;
+                cam.last_drag_cursor = None;
+            }
+            if was_chord {
+                state.match_state.input.tactical_mouse.cancel_mouse_drag();
+                state.match_state.input.tactical_mouse.release();
+                return true;
+            }
+            return false;
+        }
+        if button == MouseButton::Right {
+            let cam = &mut state.match_state.input.camera_3d;
+            if pressed {
+                if over_battlefield {
+                    cam.right_held_locked = true;
+                    if cam.left_held_locked {
+                        // LMB+RMB chord in locked mode: cancel any in-progress LMB box select & start orbit.
+                        cam.orbit_dragging = true;
+                        cam.pan_dragging = false;
+                        cam.right_press_anchor = None;
+                        cam.last_drag_cursor = Some(cursor);
+                        cam.locked_chord_consumed_left = true;
+                        cam.locked_chord_consumed_right = true;
+                        state.match_state.input.tactical_mouse.cancel_mouse_drag();
+                        state.match_state.input.tactical_mouse.release();
+                        return true;
+                    }
                     cam.right_press_anchor = Some(cursor);
                     cam.pan_dragging = false;
                 }
                 return false;
             }
+            cam.right_held_locked = false;
             cam.right_press_anchor = None;
+            let was_chord = cam.locked_chord_consumed_right || cam.orbit_dragging;
+            cam.locked_chord_consumed_right = false;
+            if cam.orbit_dragging {
+                cam.orbit_dragging = false;
+            }
             let was_pan = cam.pan_dragging;
             cam.pan_dragging = false;
             if !cam.orbit_dragging && !cam.pan_dragging {
                 cam.last_drag_cursor = None;
             }
-            if was_pan {
+            if was_chord || was_pan {
                 state.match_state.input.tactical_mouse.cancel_mouse_drag();
                 state.match_state.input.tactical_mouse.release();
                 return true;
@@ -3834,11 +3929,6 @@ pub(crate) fn handle_mouse_button(
             return false;
         }
         if button == MouseButton::Middle {
-            let over_battlefield = crate::app::input::camera::cursor_over_battlefield(state);
-            let cursor = [
-                state.match_state.input.cursor_x,
-                state.match_state.input.cursor_y,
-            ];
             let cam = &mut state.match_state.input.camera_3d;
             if pressed {
                 if !over_battlefield {
@@ -3910,6 +4000,17 @@ pub(crate) fn handle_cursor_moved(state: &mut AppState) -> bool {
     let locked_rts = !state.match_state.input.camera_3d.fps_active
         && state.match_state.input.camera_3d.rts_view_locked;
     if locked_rts {
+        if state.match_state.input.camera_3d.orbit_dragging {
+            let cam = &mut state.match_state.input.camera_3d;
+            let prev = cam.last_drag_cursor.unwrap_or(cursor);
+            let dx = cursor[0] - prev[0];
+            let dy = cursor[1] - prev[1];
+            cam.last_drag_cursor = Some(cursor);
+            cam.yaw = (cam.yaw + dx * ORBIT_SENSITIVITY).rem_euclid(TAU);
+            cam.pitch = (cam.pitch + dy * ORBIT_SENSITIVITY).clamp(MIN_PITCH, MAX_PITCH);
+            state.platform.window.request_redraw();
+            return true;
+        }
         if let Some(anchor) = state.match_state.input.camera_3d.right_press_anchor
             && !state.match_state.input.camera_3d.pan_dragging
         {
@@ -4674,7 +4775,7 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
 
     let cam = &mut state.match_state.input.camera_3d;
     cam.yaw = (cam.yaw + turn_yaw * YAW_KEY_SPEED_RAD_PER_SEC * dt).rem_euclid(TAU);
-    let speed = PAN_SPEED_CELLS_PER_SEC * (cam.distance / DEFAULT_DISTANCE).clamp(0.45, 2.8);
+    let speed = PAN_SPEED_CELLS_PER_SEC * (cam.distance / DEFAULT_DISTANCE).clamp(0.45, 9.5);
     let dir = (cam.flat_forward() * move_fwd + cam.flat_right() * move_right).normalize_or_zero();
     cam.target_cell[0] += dir.x * speed * dt;
     cam.target_cell[1] += dir.z * speed * dt;
@@ -4869,6 +4970,18 @@ fn screen_ray_from_vp(
 ) -> Option<(Vec3, Vec3)> {
     let ndc_x = ((screen_x - vp[0]) / vp[2]) * 2.0 - 1.0;
     let ndc_y = 1.0 - ((screen_y - vp[1]) / vp[3]) * 2.0;
+    let is_ortho = view_proj.row(3).truncate().length_squared() < 1e-6;
+    if is_ortho {
+        let inv = view_proj.inverse();
+        let near_pt = inv.project_point3(Vec3::new(ndc_x, ndc_y, 0.0));
+        let far_pt = inv.project_point3(Vec3::new(ndc_x, ndc_y, 1.0));
+        let dir = (far_pt - near_pt).normalize_or_zero();
+        return if dir.length_squared() < 1e-6 {
+            None
+        } else {
+            Some((near_pt, dir))
+        };
+    }
     // The center ray is the exact camera forward axis. Avoid subtracting
     // large world coordinates at high zoom near the far corner of a map.
     let dir = if ndc_x == 0.0 && ndc_y == 0.0 && view_proj.row(3).w.is_finite()
@@ -5566,17 +5679,18 @@ mod tests {
     }
 
     #[test]
-    fn help_only_toggles_once_per_press_for_an_attached_actor() {
+    fn help_toggles_once_per_press_in_global_and_actor_modes() {
         let mut cam = Camera3DState::default();
-        cam.fps_active = true;
-        assert!(!cam.toggle_unit_help(true, false));
-        cam.fps_unit_id = Some(42);
         assert!(cam.toggle_unit_help(true, false));
         cam.toggle_unit_help(true, true);
         cam.toggle_unit_help(false, false);
         assert!(cam.unit_help_open);
         cam.toggle_unit_help(true, false);
         assert!(!cam.unit_help_open);
+        cam.fps_active = true;
+        cam.fps_unit_id = Some(42);
+        assert!(cam.toggle_unit_help(true, false));
+        assert!(cam.unit_help_open);
     }
 
     #[test]

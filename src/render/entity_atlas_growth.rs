@@ -20,6 +20,7 @@
 use std::sync::mpsc;
 
 use crate::assets::asset_manager::AssetManager;
+use crate::assets::pal_file::Palette;
 use crate::map::houses::HouseColorMap;
 use crate::render::batch::BatchRenderer;
 use crate::render::sprite_atlas::{
@@ -47,6 +48,15 @@ pub(crate) struct GrowthSource<'a> {
 /// The growth running for a match's SHP atlas.
 #[derive(Default)]
 pub(crate) struct EntityAtlasGrowth {
+    /// Background mmap prefault pass warming cold MIX pages before
+    /// `prepare_sprite_atlas` touches headers on the main thread.
+    prefault: Option<mpsc::Receiver<()>>,
+    /// Set once `prefault` finishes so the immediately following `start()`
+    /// runs `prepare_sprite_atlas` directly without re-spawning a prefault.
+    prefault_ready: bool,
+    /// Cached `(theater_name, unit_palette, iso_palette)` so incremental
+    /// refreshes don't re-read and re-log theater palettes every time.
+    cached_palettes: Option<(String, Palette, Palette)>,
     sprite: Option<Growth<ShpRasterOutput, ShpAtlasUpload>>,
     /// Growths published so far. Each one draws sprites the previous picture
     /// lacked, so the redraw gate keys on it.
@@ -172,7 +182,7 @@ impl EntityAtlasGrowth {
     /// for this only when [`EntityAtlasCheck`] finds a miss.
     pub(crate) fn start(&mut self, source: &GrowthSource, sprite_atlas: Option<&SpriteAtlas>) {
         let sim = source.sim;
-        if self.sprite.is_some() {
+        if self.sprite.is_some() || self.prefault.is_some() {
             return;
         }
         // Map load collects the same coverage (`prepare_presentation_manifest`).
@@ -190,23 +200,86 @@ impl EntityAtlasGrowth {
             &coverage.frozen_keys,
             source.rules,
         ) {
+            self.prefault_ready = false;
             return;
         }
+        // On native incremental refreshes, warm cold MIX mmap pages on a
+        // background worker first so `prepare_sprite_atlas` never stalls the
+        // main thread on OS disk page-faults.
+        #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+        if !self.prefault_ready
+            && let Some(existing) = sprite_atlas
+        {
+            let sources = sprite_atlas::collect_growth_prefault_sources(
+                sim.entities(),
+                source.asset_manager,
+                source.theater_ext,
+                source.theater_name,
+                source.rules,
+                source.rules.map(|rules| rules.art()),
+                source.house_colors,
+                &coverage.extra_types,
+                &coverage.frozen_keys,
+                existing,
+                Some(sim.interner()),
+            );
+            if !sources.is_empty() {
+                let (tx, rx) = mpsc::channel();
+                if std::thread::Builder::new()
+                    .name("shp-atlas-prefault".into())
+                    .spawn(move || {
+                        let mut acc = 0u8;
+                        for bytes in sources {
+                            let slice: &[u8] = bytes.as_ref();
+                            let mut off = 0usize;
+                            while off < slice.len() {
+                                acc = acc.wrapping_add(slice[off]);
+                                off += 4096;
+                            }
+                            if let Some(&last) = slice.last() {
+                                acc = acc.wrapping_add(last);
+                            }
+                        }
+                        std::hint::black_box(acc);
+                        let _ = tx.send(());
+                    })
+                    .is_ok()
+                {
+                    self.prefault = Some(rx);
+                    return;
+                }
+            }
+        }
+        self.prefault_ready = false;
+
         // Growth pages must key on the palettes the load-time pages used.
-        let Some((palette, cell_palette)) = crate::map::theater::load_theater_unit_and_iso_palettes(
-            source.asset_manager,
-            source.theater_name,
-        ) else {
-            log::warn!("Sprite atlas refresh skipped: theater palettes not found");
-            return;
-        };
+        let palettes_hit = self
+            .cached_palettes
+            .as_ref()
+            .is_some_and(|(name, _, _)| name.eq_ignore_ascii_case(source.theater_name));
+        if !palettes_hit {
+            let Some((palette, cell_palette)) =
+                crate::map::theater::load_theater_unit_and_iso_palettes(
+                    source.asset_manager,
+                    source.theater_name,
+                )
+            else {
+                log::warn!("Sprite atlas refresh skipped: theater palettes not found");
+                return;
+            };
+            self.cached_palettes = Some((source.theater_name.to_string(), palette, cell_palette));
+        }
+        let (_, palette, cell_palette) = self
+            .cached_palettes
+            .as_ref()
+            .expect("cached theater palettes populated above");
         log::info!("Refreshing the sprite atlas: new SHP object types or colour remaps");
         let began = Instant::now();
         let prepared = sprite_atlas::prepare_sprite_atlas(
             source.max_texture_dimension_2d,
             sim.entities(),
             source.asset_manager,
-            &palette,
+            palette,
             source.theater_ext,
             source.theater_name,
             source.rules,
@@ -216,7 +289,7 @@ impl EntityAtlasGrowth {
             &coverage.anim_remap_keys,
             &coverage.cell_drawer_type_ids,
             &coverage.frozen_keys,
-            Some(&cell_palette),
+            Some(cell_palette),
             sprite_atlas,
             Some(sim.interner()),
         );
@@ -264,6 +337,23 @@ impl EntityAtlasGrowth {
         sprite_atlas: &mut Option<SpriteAtlas>,
         wait: bool,
     ) -> bool {
+        if let Some(rx) = &self.prefault {
+            let done = if wait {
+                rx.recv().map_err(|_| mpsc::TryRecvError::Disconnected)
+            } else {
+                rx.try_recv()
+            };
+            match done {
+                Ok(()) | Err(mpsc::TryRecvError::Disconnected) => {
+                    self.prefault = None;
+                    self.prefault_ready = true;
+                    // Ask the caller (`publish_entity_atlas_growth`) to invoke
+                    // `refresh_entity_atlases` now that the pages are warm.
+                    return true;
+                }
+                Err(mpsc::TryRecvError::Empty) => return false,
+            }
+        }
         let published = self.published;
         if let Some((growth, output)) = finished(&mut self.sprite, wait)
             && growth.publish("Sprite", output, |upload, output| {
@@ -278,6 +368,9 @@ impl EntityAtlasGrowth {
     /// Drop the running growth unpublished. Called wherever the atlas it was
     /// prepared against is freed or replaced.
     pub(crate) fn cancel(&mut self) {
+        self.prefault = None;
+        self.prefault_ready = false;
+        self.cached_palettes = None;
         self.sprite = None;
     }
 
@@ -287,7 +380,7 @@ impl EntityAtlasGrowth {
 
     #[cfg(test)]
     pub(crate) fn running(&self) -> bool {
-        self.sprite.is_some()
+        self.sprite.is_some() || self.prefault.is_some()
     }
 }
 

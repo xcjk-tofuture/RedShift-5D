@@ -207,12 +207,20 @@ pub(crate) fn fps_special_facility_interact_f(
     }
 
     let resolved_target = resolve_target(sim, target_id, aim_cell);
-    // Never redirect a deliberate disguise to a nearby grinder or reactor.
-    if resolved_target.and_then(|id| sim.substrate.entities.get(id))
+    // Never redirect a deliberate disguise or boarding aim to a nearby grinder or reactor.
+    if resolved_target
+        .and_then(|id| sim.substrate.entities.get(id))
         .is_some_and(|target| target.category() == EntityCategory::Infantry)
-        && sim.substrate.entities.get(unit_id)
-            .and_then(|e| sim.object_type(e.type_ref(), rules)).is_some_and(|o| o.agent)
+        && sim
+            .substrate
+            .entities
+            .get(unit_id)
+            .and_then(|e| sim.object_type(e.type_ref(), rules))
+            .is_some_and(|o| o.agent)
     {
+        return FpsUnitActionOutcome::noop();
+    }
+    if resolved_target.is_some_and(|tid| is_allied_mobile_transport(sim, rules, unit_id, tid)) {
         return FpsUnitActionOutcome::noop();
     }
     let is_friendly_facility = |sim_ref: &Simulation, bid: u64| -> Option<(bool, bool, bool)> {
@@ -401,6 +409,29 @@ pub fn fps_allied_interact_f(
     let is_chrono_harvester = object.teleporter && object.harvester;
     let target = resolve_target(sim, target_id, aim_cell);
 
+    let is_transport = passengers > 0 && category.is_foot_or_air() && !object.is_simple_deployer;
+    if is_transport {
+        return transport_interact(
+            sim,
+            unit_id,
+            target,
+            rules,
+            overlay_registry,
+            effects,
+        );
+    }
+    // Any non-transport vehicle or infantry aiming directly at a friendly mobile
+    // transport (`Passengers > 0` in the active map rules) can press F to board it
+    // whenever map rules (`Size <= SizeLimit`, capacity, etc.) allow.
+    // Leave Crazy Ivan (`IVAN`/`CIVAN`) free to plant bombs on friendly transports
+    // and Dolphin (`DLPH`) free to rescue squid-entangled allies.
+    if !matches!(type_name.as_str(), "IVAN" | "CIVAN")
+        && let Some(tid) = target
+        && is_allied_mobile_transport(sim, rules, unit_id, tid)
+        && !(type_name == "DLPH" && victim_is_friendly_entangled(sim, entity.owner(), tid))
+    {
+        return board_aimed_transport(sim, unit_id, tid, rules, overlay_registry, effects);
+    }
     if type_name == "ENGI" || is_engineer {
         return engineer_interact(sim, unit_id, target, rules, overlay_registry, effects);
     }
@@ -420,19 +451,6 @@ pub fn fps_allied_interact_f(
     }
     if type_name == "GI" || is_occupier {
         return garrison_interact(sim, unit_id, target, rules, overlay_registry, effects);
-    }
-    if matches!(type_name.as_str(), "FV" | "BFRT" | "SHAD" | "LCRF")
-        || (passengers > 0 && category.is_foot_or_air())
-    {
-        return transport_interact(
-            sim,
-            unit_id,
-            target,
-            &type_name,
-            rules,
-            overlay_registry,
-            effects,
-        );
     }
     if type_name == "CMIN" || is_chrono_harvester {
         return match crate::sim::world::fps_specials_a::fps_harvest_ore_step(
@@ -485,7 +503,7 @@ pub fn fps_allied_special_r(
     if type_name == "CMIN" || is_chrono_harvester {
         return chrono_miner_return(sim, unit_id, rules, effects);
     }
-    if matches!(type_name.as_str(), "FV" | "BFRT" | "LCRF" | "SHAD") || passengers > 0 {
+    if passengers > 0 && category.is_foot_or_air() && !object.is_simple_deployer {
         let unloaded = transport_unload_all(sim, unit_id, rules, overlay_registry, effects);
         return if unloaded > 0 {
             FpsUnitActionOutcome::done(format!("已卸载 {unloaded} 名乘客"))
@@ -1079,43 +1097,146 @@ fn garrison_interact(
 // Transports
 // ---------------------------------------------------------------------------
 
-fn transport_interact(
+fn is_mobile_transport_object(
+    category: EntityCategory,
+    object: &crate::rules::object_type::ObjectType,
+) -> bool {
+    matches!(category, EntityCategory::Unit | EntityCategory::Aircraft)
+        && object.passengers > 0
+        && !object.is_simple_deployer
+}
+
+fn is_allied_mobile_transport(
+    sim: &Simulation,
+    rules: &RuleSet,
+    actor_id: u64,
+    target_id: u64,
+) -> bool {
+    if actor_id == target_id {
+        return false;
+    }
+    let Some(actor) = sim.substrate.entities.get(actor_id) else {
+        return false;
+    };
+    let Some(target) = sim.substrate.entities.get(target_id) else {
+        return false;
+    };
+    if !entity_is_usable(target) {
+        return false;
+    }
+    let Some(target_obj) = sim.object_type(target.type_ref(), rules) else {
+        return false;
+    };
+    is_mobile_transport_object(target.category(), target_obj)
+        && crate::sim::combat::combat_weapon::is_ally_by_object(
+            Some(&sim.house_alliances),
+            &sim.interner,
+            actor.owner(),
+            target.owner(),
+        )
+}
+
+fn board_aimed_transport(
     sim: &mut Simulation,
-    unit_id: u64,
-    target_id: Option<u64>,
-    type_name: &str,
+    passenger_id: u64,
+    carrier_id: u64,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
     effects: &mut FrameEffects<'_>,
 ) -> FpsUnitActionOutcome {
-    // Helicopters keep the existing landing / untargeted takeoff control.
+    if !eligible_passenger(sim, rules, carrier_id, passenger_id, false) {
+        return FpsUnitActionOutcome::done("目标载具无法装载当前单位");
+    }
+    if !within_reach(sim, rules, passenger_id, carrier_id, REACH_4_0_CELLS_SQ) {
+        return FpsUnitActionOutcome::done("请靠近载具后再登车");
+    }
+    let arm = if sim
+        .substrate
+        .entities
+        .get(passenger_id)
+        .is_some_and(|pax| pax.category() == EntityCategory::Infantry)
+    {
+        BoardingArm::InfantryTransport
+    } else {
+        BoardingArm::UnitTransport
+    };
+    let tracer = entity_tracer(sim, passenger_id, carrier_id);
+    if board_passenger(
+        sim,
+        rules,
+        passenger_id,
+        carrier_id,
+        arm,
+        overlay_registry,
+        effects,
+    ) {
+        return FpsUnitActionOutcome::done("已登上载具").with_tracer(tracer);
+    }
+    FpsUnitActionOutcome::done("登车载具失败")
+}
+
+fn transport_interact(
+    sim: &mut Simulation,
+    unit_id: u64,
+    target_id: Option<u64>,
+    rules: &RuleSet,
+    overlay_registry: Option<&OverlayTypeRegistry>,
+    effects: &mut FrameEffects<'_>,
+) -> FpsUnitActionOutcome {
+    let Some((category, passengers_cap, ares_by_size)) = sim
+        .substrate
+        .entities
+        .get(unit_id)
+        .and_then(|e| {
+            let obj = sim.object_type(e.type_ref(), rules)?;
+            Some((e.category(), obj.passengers, obj.ares_passengers_by_size))
+        })
+    else {
+        return FpsUnitActionOutcome::noop();
+    };
+    // Air transports keep the existing landing / untargeted takeoff control.
     // An attempted pickup (even if it fails) leaves a grounded craft in place.
-    let helicopter = matches!(type_name, "SHAD" | "HIND");
+    let helicopter = category == EntityCategory::Aircraft;
     if helicopter && !sim.fps_air_landed() {
         sim.set_fps_air_landed(true);
         return FpsUnitActionOutcome::done("运输直升机已降落");
     }
-    let allows_vehicles = matches!(type_name, "LCRF" | "SAPC" | "YHVR" | "YAPC");
-    let cargo = sim.substrate.entities.get(unit_id).and_then(|e| e.passenger_role().cargo());
+    let cargo = sim
+        .substrate
+        .entities
+        .get(unit_id)
+        .and_then(|e| e.passenger_role().cargo());
     let loaded = cargo.is_some_and(|c| c.count() > 0);
-    let full = cargo.is_some_and(|c| c.total_size() >= c.capacity() as i32);
-    let candidate = if let Some(target) = target_id {
-        if full {
-            return FpsUnitActionOutcome::done("载具已满");
+    let full = cargo.is_some_and(|c| {
+        if rules.ares_form() && !ares_by_size {
+            c.count() as i32 >= passengers_cap
+        } else {
+            c.total_size() >= passengers_cap
         }
-        if target == unit_id || !eligible_passenger(sim, rules, unit_id, target, allows_vehicles) {
+    });
+    let candidate = if let Some(target) = target_id {
+        if target != unit_id && eligible_passenger(sim, rules, unit_id, target, true) {
+            if !within_reach(sim, rules, unit_id, target, REACH_4_0_CELLS_SQ) {
+                return FpsUnitActionOutcome::done("请靠近乘客后再装载");
+            }
+            Some(target)
+        } else if is_allied_mobile_transport(sim, rules, unit_id, target)
+            && eligible_passenger(sim, rules, target, unit_id, false)
+        {
+            // Piloting a smaller transport (e.g. IFV / modded Battle Fortress)
+            // aimed at a larger friendly transport that can carry it: board it!
+            return board_aimed_transport(sim, unit_id, target, rules, overlay_registry, effects);
+        } else if full {
+            return FpsUnitActionOutcome::done("载具已满");
+        } else {
             return FpsUnitActionOutcome::done("目标无法登车");
         }
-        if !within_reach(sim, rules, unit_id, target, REACH_4_0_CELLS_SQ) {
-            return FpsUnitActionOutcome::done("请靠近乘客后再装载");
-        }
-        Some(target)
     } else if helicopter && loaded {
         None
     } else if full {
         return FpsUnitActionOutcome::done("载具已满");
     } else {
-        nearest_eligible_passenger(sim, rules, unit_id, allows_vehicles, REACH_3_5_CELLS_SQ)
+        nearest_eligible_passenger(sim, rules, unit_id, REACH_3_5_CELLS_SQ)
     };
     if let Some(passenger) = candidate {
         let arm = if sim
@@ -1160,28 +1281,58 @@ fn eligible_passenger(
     rules: &RuleSet,
     carrier_id: u64,
     passenger_id: u64,
-    allows_vehicles: bool,
+    reject_network_hero: bool,
 ) -> bool {
+    if carrier_id == passenger_id {
+        return false;
+    }
     let Some(carrier) = sim.substrate.entities.get(carrier_id) else {
         return false;
     };
     let Some(passenger) = sim.substrate.entities.get(passenger_id) else {
         return false;
     };
+    let Some(carrier_obj) = sim.object_type(carrier.type_ref(), rules) else {
+        return false;
+    };
+    let Some(passenger_obj) = sim.object_type(passenger.type_ref(), rules) else {
+        return false;
+    };
+    if !is_mobile_transport_object(carrier.category(), carrier_obj) {
+        return false;
+    }
+    if rules.ares() && carrier_obj.techno_combat().movement().no_manual_enter() {
+        return false;
+    }
     if !entity_is_usable(passenger)
-        || sim.is_network_hero(passenger_id)
+        || (reject_network_hero && sim.is_network_hero(passenger_id))
         || passenger.passenger_role().is_inside_transport()
-        || passenger.passenger_role().is_transport()
     {
         return false;
     }
-    let allowed_category = match passenger.category() {
-        EntityCategory::Infantry => true,
-        EntityCategory::Unit => allows_vehicles,
-        _ => false,
-    };
-    if !allowed_category {
+    if !matches!(
+        passenger.category(),
+        EntityCategory::Infantry | EntityCategory::Unit
+    ) {
         return false;
+    }
+    if passenger.category() == EntityCategory::Infantry && passenger_obj.balloon_hover {
+        return false;
+    }
+    // AircraftClass::Receive_Radio only checks passenger count; enforce the
+    // map's SizeLimit= here so vanilla air transports stay infantry-only while
+    // custom maps raising SizeLimit= can load vehicles too.
+    if carrier.category() == EntityCategory::Aircraft {
+        if carrier_obj.size_limit > 0.0 {
+            if !crate::sim::passenger::PassengerCargo::size_within_limit(
+                passenger_obj.size,
+                carrier_obj.size_limit,
+            ) {
+                return false;
+            }
+        } else if passenger.category() != EntityCategory::Infantry {
+            return false;
+        }
     }
     if !crate::sim::combat::combat_weapon::is_ally_by_object(
         Some(&sim.house_alliances),
@@ -1198,7 +1349,6 @@ fn nearest_eligible_passenger(
     sim: &Simulation,
     rules: &RuleSet,
     carrier_id: u64,
-    allows_vehicles: bool,
     reach_sq: i64,
 ) -> Option<u64> {
     let carrier_position = sim
@@ -1211,8 +1361,7 @@ fn nearest_eligible_passenger(
         .values()
         .filter_map(|candidate| {
             let id = candidate.stable_id();
-            if id == carrier_id || !eligible_passenger(sim, rules, carrier_id, id, allows_vehicles)
-            {
+            if id == carrier_id || !eligible_passenger(sim, rules, carrier_id, id, true) {
                 return None;
             }
             let position = ground_pose::position_world_coord(&candidate.position);
@@ -4818,5 +4967,222 @@ Warhead=SA
             Some(crate::sim::movement::infantry_action::DO_TREAD),
             "stopping in water under FPS must enter DO_TREAD (16)"
         );
+    }
+
+    #[test]
+    fn bfrt_boarding_follows_map_rules_for_vehicles_and_passenger_f_key() {
+        let make_world = |bfrt_passengers: i32, bfrt_size_limit: i32| {
+            let ini = format!(
+                "\
+                [VehicleTypes]\n\
+                0=BFRT\n\
+                1=MTNK\n\
+                2=FV\n\
+                [InfantryTypes]\n\
+                0=GI\n\
+                [BFRT]\n\
+                Strength=600\n\
+                Speed=4\n\
+                Size=6\n\
+                Passengers={bfrt_passengers}\n\
+                SizeLimit={bfrt_size_limit}\n\
+                OpenTopped=yes\n\
+                Locomotor={{4A582741-9839-11d1-B709-00A024DDAFD1}}\n\
+                [MTNK]\n\
+                Strength=300\n\
+                Speed=6\n\
+                Size=3\n\
+                Locomotor={{4A582741-9839-11d1-B709-00A024DDAFD1}}\n\
+                [FV]\n\
+                Strength=200\n\
+                Speed=6\n\
+                Size=3\n\
+                Passengers=1\n\
+                SizeLimit=1\n\
+                Gunner=yes\n\
+                Locomotor={{4A582741-9839-11d1-B709-00A024DDAFD1}}\n\
+                [GI]\n\
+                Strength=125\n\
+                Speed=4\n\
+                Size=1\n\
+                Locomotor={{4A582744-9839-11d1-B709-00A024DDAFD1}}\n"
+            );
+            let (mut sim, rules, registry) =
+                crate::sim::world::entry_test_fixture::fixture_with_rules(&ini);
+            let americans = sim.interner.intern("Americans");
+            sim.houses
+                .register(HouseState::new(americans, 0, None, true, 10_000, 10));
+            (sim, rules, registry)
+        };
+
+        // 1. Vanilla rules (Passengers=5, SizeLimit=2): vehicles (Size=3) MUST NOT board BFRT
+        //    from either the BFRT driver's F or the tank driver's F.
+        {
+            let (mut sim, rules, registry) = make_world(5, 2);
+            let bfrt = spawn(&mut sim, &rules, "BFRT", "Americans", 10, 10);
+            let tank = spawn(&mut sim, &rules, "MTNK", "Americans", 11, 10);
+            sim.set_fps_controlled_entity(Some(bfrt));
+            let load_out = sim.fps_handle_interact_f(
+                bfrt,
+                Some(tank),
+                None,
+                false,
+                &rules,
+                Some(&registry),
+                &mut FrameEffects::default(),
+            );
+            assert!(load_out.consumed);
+            assert!(!is_consumed(&sim, tank), "vanilla BFRT must reject Size=3 tank");
+
+            sim.set_fps_controlled_entity(Some(tank));
+            let board_out = sim.fps_handle_interact_f(
+                tank,
+                Some(bfrt),
+                None,
+                false,
+                &rules,
+                Some(&registry),
+                &mut FrameEffects::default(),
+            );
+            assert!(board_out.consumed);
+            assert!(!is_consumed(&sim, tank), "tank F into vanilla BFRT must be rejected");
+        }
+
+        // 2. Third-party map rules (Passengers=12, SizeLimit=6):
+        //    - BFRT driver pressing F loads a friendly MTNK (both aimed and untargeted).
+        //    - Piloting a friendly MTNK or FV and pressing F aimed at BFRT boards BFRT!
+        //    - Pressing G/R on BFRT unloads all embarked vehicles cleanly back onto the map.
+        {
+            let (mut sim, rules, registry) = make_world(12, 6);
+            let bfrt = spawn(&mut sim, &rules, "BFRT", "Americans", 10, 10);
+            let tank1 = spawn(&mut sim, &rules, "MTNK", "Americans", 11, 10);
+            let tank2 = spawn(&mut sim, &rules, "MTNK", "Americans", 10, 11);
+            let ifv = spawn(&mut sim, &rules, "FV", "Americans", 9, 10);
+
+            // BFRT driver loads tank1 with F (untargeted nearest eligible vehicle).
+            sim.set_fps_controlled_entity(Some(bfrt));
+            let out1 = sim.fps_handle_interact_f(
+                bfrt,
+                None,
+                None,
+                false,
+                &rules,
+                Some(&registry),
+                &mut FrameEffects::default(),
+            );
+            assert!(out1.consumed, "{out1:?}");
+            let first_count = sim
+                .substrate
+                .entities
+                .get(bfrt)
+                .unwrap()
+                .passenger_role()
+                .cargo()
+                .map_or(0, |c| c.count());
+            assert_eq!(first_count, 1, "modded BFRT must load nearby vehicle on F");
+
+            // Load the remaining aimed tank from the passenger's own FPS F key.
+            let remaining_tank = if is_consumed(&sim, tank1) { tank2 } else { tank1 };
+            sim.set_fps_controlled_entity(Some(remaining_tank));
+            let out2 = sim.fps_handle_interact_f(
+                remaining_tank,
+                Some(bfrt),
+                None,
+                false,
+                &rules,
+                Some(&registry),
+                &mut FrameEffects::default(),
+            );
+            assert!(out2.consumed, "{out2:?}");
+            assert!(
+                is_consumed(&sim, remaining_tank),
+                "piloted tank pressing F aimed at modded BFRT must board it"
+            );
+
+            // Even a smaller transport (FV, Size=3) can board modded BFRT (SizeLimit=6) on F.
+            if !is_consumed(&sim, ifv) {
+                sim.set_fps_controlled_entity(Some(ifv));
+                let out3 = sim.fps_handle_interact_f(
+                    ifv,
+                    Some(bfrt),
+                    None,
+                    false,
+                    &rules,
+                    Some(&registry),
+                    &mut FrameEffects::default(),
+                );
+                assert!(out3.consumed, "{out3:?}");
+                assert!(
+                    is_consumed(&sim, ifv),
+                    "piloted FV pressing F aimed at modded BFRT must board it"
+                );
+            }
+
+            let loaded_count = sim
+                .substrate
+                .entities
+                .get(bfrt)
+                .unwrap()
+                .passenger_role()
+                .cargo()
+                .map_or(0, |c| c.count());
+            assert_eq!(loaded_count, 3, "BFRT should hold all 3 vehicles (size 9 <= 12)");
+
+            // Unload all via R (or G) back onto open ground.
+            sim.set_fps_controlled_entity(Some(bfrt));
+            let unload = sim.fps_handle_special_r(
+                bfrt,
+                None,
+                &rules,
+                Some(&registry),
+                &mut FrameEffects::default(),
+            );
+            assert!(unload.consumed, "{unload:?}");
+            let after_count = sim
+                .substrate
+                .entities
+                .get(bfrt)
+                .unwrap()
+                .passenger_role()
+                .cargo()
+                .map_or(0, |c| c.count());
+            assert_eq!(after_count, 0, "all vehicles must unload from modded BFRT");
+            for v in [tank1, tank2, ifv] {
+                assert!(
+                    sim.substrate
+                        .entities
+                        .get(v)
+                        .is_some_and(|e| e.is_object_alive() && !e.in_limbo()),
+                    "unloaded vehicle {v} must be live on the map"
+                );
+            }
+        }
+
+        // 3. Map disables BFRT transport capacity (Passengers=0): F/R must not treat BFRT as a transport.
+        {
+            let (mut sim, rules, registry) = make_world(0, 0);
+            let bfrt = spawn(&mut sim, &rules, "BFRT", "Americans", 10, 10);
+            let gi = spawn(&mut sim, &rules, "GI", "Americans", 11, 10);
+            sim.set_fps_controlled_entity(Some(bfrt));
+            let f_out = sim.fps_handle_interact_f(
+                bfrt,
+                Some(gi),
+                None,
+                false,
+                &rules,
+                Some(&registry),
+                &mut FrameEffects::default(),
+            );
+            assert!(!f_out.consumed, "BFRT with Passengers=0 must not hijack F as a transport");
+            assert!(!is_consumed(&sim, gi));
+            let r_out = sim.fps_handle_special_r(
+                bfrt,
+                None,
+                &rules,
+                Some(&registry),
+                &mut FrameEffects::default(),
+            );
+            assert!(!r_out.consumed, "BFRT with Passengers=0 must not hijack R as a transport");
+        }
     }
 }

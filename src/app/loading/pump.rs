@@ -2238,6 +2238,31 @@ fn publish_load_complete(
         state.renderer.gpu.config.height,
     ];
     let scale = loading_scale(state);
+    // Compile 3D shader pipelines while the native loading screen & progress bar
+    // are still visible (never drop into a black screen in InGame while compiling).
+    if state.renderer.world_3d_renderer.is_none() {
+        if let Some(native) = native.as_mut() {
+            let _ = advance_and_present_native_progress(
+                show_progress,
+                &state.renderer.gpu,
+                &state.renderer.shell_surface_presenter,
+                &state.renderer.depth_view,
+                &state.renderer.batch_renderer,
+                &state.renderer.bit_font,
+                &state.renderer.performance_overlay,
+                native,
+                92,
+                render_size,
+                scale,
+                crate::app::lan_service::LoadingNetworkService::borrow(
+                    &mut state.match_state.session,
+                    state.match_state.lan_service.as_mut(),
+                    state.platform.capture_client_size.is_some(),
+                )?,
+            );
+        }
+        crate::app::presentation::render::ensure_world_3d_renderer(state);
+    }
     if let Some(native) = native.as_mut() {
         result.scenario.campaign_names = native.campaign_names.take();
         let terminal_raw_percent = native.progress_cadence.terminal_raw_percent();

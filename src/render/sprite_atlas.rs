@@ -694,6 +694,8 @@ pub struct SpriteAtlas {
     shp_files: ShpFiles,
     /// ProjectileType image binding is separate from AnimType frame sources.
     projectile_files: HashMap<String, (String, u16)>,
+    /// House colours whose `FirersPalette=` projectile frames are already resident.
+    covered_projectile_colors: HashSet<HouseColorIndex>,
     effects: EffectRegistry,
     /// Page refreshes append to; created when the first refresh needs room.
     growth: Option<GrowthShelf>,
@@ -770,6 +772,7 @@ impl SpriteAtlas {
             harvest_overlay_loaded: false,
             shp_files: HashMap::new(),
             projectile_files: HashMap::new(),
+            covered_projectile_colors: HashSet::new(),
             effects: EffectRegistry::default(),
             growth: None,
             growth_indices: HashMap::new(),
@@ -2004,9 +2007,10 @@ fn infantry_asset_frames(
 /// Infantry disguise type can be absent from the placed set; its rules class
 /// still supplies the Infantry source and signed record bank.
 ///
-/// Return decoded object sources for the render pass to consume, so each
-/// Infantry type's frame membership and each SHP object's shadow frames are
-/// computed from its resolved SHP once per refresh, independent of house colour.
+/// Return resolved undecoded object sources alongside their header frame
+/// counts, so each Infantry type's frame membership and each SHP object's
+/// shadow frames are computed without RLE-decoding pixels on the main thread;
+/// [`ShpRasterWork`] decodes the pixels on its background worker.
 fn insert_new_object_keys(
     needed: &mut HashSet<ShpSpriteKey>,
     new_objects: &HashSet<(String, HouseColorIndex)>,
@@ -2017,7 +2021,7 @@ fn insert_new_object_keys(
     theater_name: &str,
     rules: Option<&RuleSet>,
     art: Option<&ArtRegistry>,
-) -> HashMap<(ShpImageKind, String), Option<ShpSource>> {
+) -> HashMap<(ShpImageKind, String), Option<(FoundShp, u16)>> {
     let categories: HashMap<&str, EntityCategory> = entities
         .values()
         .filter(|entity| !entity.is_voxel())
@@ -2028,7 +2032,7 @@ fn insert_new_object_keys(
             )
         })
         .collect();
-    let mut sources = HashMap::new();
+    let mut sources: HashMap<(ShpImageKind, String), Option<(FoundShp, u16)>> = HashMap::new();
     let mut frame_sets: HashMap<&str, Vec<u16>> = HashMap::new();
     let water_images = ares_shp_water_image_types(rules);
     for (type_str, color_idx) in new_objects {
@@ -2048,7 +2052,7 @@ fn insert_new_object_keys(
             });
         let infantry_frames = if category == EntityCategory::Infantry {
             let frames = frame_sets.entry(type_str.as_str()).or_insert_with(|| {
-                let source = load_shp_source(
+                let source = find_shp_source(
                     asset_manager,
                     type_str,
                     None,
@@ -2057,7 +2061,11 @@ fn insert_new_object_keys(
                     rules,
                     art,
                     ShpImageKind::Object,
-                );
+                )
+                .and_then(|found| {
+                    let count = ShpFile::frame_count_from_bytes(&found.data).ok()?;
+                    Some((found, count))
+                });
                 let actions = rules
                     .and_then(|rules| {
                         rules.animation_sequence_in_category(
@@ -2067,13 +2075,7 @@ fn insert_new_object_keys(
                     })
                     .and_then(|set| set.infantry_actions());
                 let frames = match (source.as_ref(), actions) {
-                    (Some(source), Some(actions)) => {
-                        // ShpFile's parser reads the u16 header count. Keep
-                        // admission unavailable if that invariant is absent.
-                        u16::try_from(source.shp.frames.len())
-                            .map(|count| infantry_asset_frames(actions, count))
-                            .unwrap_or_default()
-                    }
+                    (Some((_, count)), Some(actions)) => infantry_asset_frames(actions, *count),
                     _ => Vec::new(),
                 };
                 sources.insert((ShpImageKind::Object, type_str.clone()), source);
@@ -2097,12 +2099,13 @@ fn insert_new_object_keys(
             EntityCategory::Structure | EntityCategory::Unit | EntityCategory::Infantry
         ) {
             // Resolve the actual theater/rules-selected object source once and
-            // retain it for rendering. Its physical frame count establishes
-            // the embedded shadow half; Type.Image text alone does not.
+            // retain its undecoded bytes for the raster worker. Its physical
+            // header frame count establishes the embedded shadow half;
+            // Type.Image text alone does not.
             let source = sources
                 .entry((ShpImageKind::Object, type_str.clone()))
                 .or_insert_with(|| {
-                    load_shp_source(
+                    find_shp_source(
                         asset_manager,
                         type_str,
                         None,
@@ -2112,11 +2115,12 @@ fn insert_new_object_keys(
                         art,
                         ShpImageKind::Object,
                     )
+                    .and_then(|found| {
+                        let count = ShpFile::frame_count_from_bytes(&found.data).ok()?;
+                        Some((found, count))
+                    })
                 });
-            if let Some(raw_count) = source
-                .as_ref()
-                .and_then(|source| u16::try_from(source.shp.frames.len()).ok())
-            {
+            if let Some(&(_, raw_count)) = source.as_ref() {
                 // Unit73C6AD..73C6D3 draws a counting Unit's death image, which
                 // no sequence holds. Past the SHP, GetFrameData (0x0069E740)
                 // answers NULL and nothing draws.
@@ -2395,23 +2399,21 @@ pub(crate) fn prepare_sprite_atlas(
         .map(|atlas| atlas.object_shp_frame_counts.clone())
         .unwrap_or_default();
     for ((kind, type_id), source) in &object_sources {
-        if let Some(source) = source
-            && let Ok(frame_count) = u16::try_from(source.shp.frames.len())
-        {
+        if let Some((found, frame_count)) = source {
             let key = type_id.to_ascii_uppercase();
-            object_shp_frame_counts.insert(key.clone(), frame_count);
-            shp_files.insert((*kind, key), source.found_name.clone());
+            object_shp_frame_counts.insert(key.clone(), *frame_count);
+            shp_files.insert((*kind, key), found.name.clone());
         }
     }
     // Frozen DrawAll4D1890 uses a saved body frame and the physical image's
     // second half as its shadow, even when the live Building no longer exists.
-    // Reuse the decoded-source owner for both registration and rendering.
+    // Reuse the resolved source for both registration and worker-thread decoding.
     needed.extend(additional_keys.iter().cloned());
     for key in additional_keys {
         let source = object_sources
             .entry((key.palette_context.image_kind(), key.type_id.to_string()))
             .or_insert_with(|| {
-                load_shp_source(
+                find_shp_source(
                     asset_manager,
                     &key.type_id,
                     None,
@@ -2421,11 +2423,13 @@ pub(crate) fn prepare_sprite_atlas(
                     art,
                     key.palette_context.image_kind(),
                 )
+                .and_then(|found| {
+                    let count = ShpFile::frame_count_from_bytes(&found.data).ok()?;
+                    Some((found, count))
+                })
             });
-        let Some(source) = source else { continue };
-        let Ok(count) = u16::try_from(source.shp.frames.len()) else {
-            continue;
-        };
+        let Some((found, count)) = source else { continue };
+        let count = *count;
         if key.palette_context.image_kind() == ShpImageKind::Object {
             object_shp_frame_counts.insert(key.type_id.to_ascii_uppercase(), count);
         }
@@ -2434,7 +2438,7 @@ pub(crate) fn prepare_sprite_atlas(
                 key.palette_context.image_kind(),
                 key.type_id.to_ascii_uppercase(),
             ),
-            source.found_name.clone(),
+            found.name.clone(),
         );
         if key.palette_context.image_kind() == ShpImageKind::Object
             && rules
@@ -2450,15 +2454,25 @@ pub(crate) fn prepare_sprite_atlas(
     let mut projectile_files = previous_atlas
         .map(|atlas| atlas.projectile_files.clone())
         .unwrap_or_default();
-    register_projectile_frames(
-        &mut needed,
-        &mut projectile_files,
-        asset_manager,
-        rules,
-        house_colors,
-        theater_ext,
-        theater_name,
-    );
+    let mut covered_projectile_colors = previous_atlas
+        .map(|atlas| atlas.covered_projectile_colors.clone())
+        .unwrap_or_default();
+    let projectiles_need_colors = previous_atlas.is_none()
+        || house_colors
+            .values()
+            .any(|color| !covered_projectile_colors.contains(color));
+    if projectiles_need_colors {
+        register_projectile_frames(
+            &mut needed,
+            &mut projectile_files,
+            asset_manager,
+            rules,
+            house_colors,
+            theater_ext,
+            theater_name,
+        );
+        covered_projectile_colors.extend(house_colors.values().copied());
+    }
 
     // Step 1b: Collect every declared building animation frame required by art
     // metadata. Runtime owns timing; atlas construction only ensures that a
@@ -2527,7 +2541,7 @@ pub(crate) fn prepare_sprite_atlas(
                 let source = object_sources
                     .entry((ShpImageKind::Object, name.clone()))
                     .or_insert_with(|| {
-                        load_shp_source(
+                        find_shp_source(
                             asset_manager,
                             &name,
                             None,
@@ -2537,15 +2551,14 @@ pub(crate) fn prepare_sprite_atlas(
                             art,
                             ShpImageKind::Object,
                         )
+                        .and_then(|found| {
+                            let count = ShpFile::frame_count_from_bytes(&found.data).ok()?;
+                            Some((found, count))
+                        })
                     });
-                if let Some(source) = source {
-                    let Ok(count) = u16::try_from(source.shp.frames.len()) else {
-                        continue;
-                    };
-                    shp_files.insert(
-                        (ShpImageKind::Object, name.clone()),
-                        source.found_name.clone(),
-                    );
+                if let Some((found, count)) = source {
+                    let count = *count;
+                    shp_files.insert((ShpImageKind::Object, name.clone()), found.name.clone());
                     object_shp_frame_counts.insert(name.clone(), count);
                     for frame in 0..count {
                         needed.insert(ShpSpriteKey {
@@ -2614,9 +2627,9 @@ pub(crate) fn prepare_sprite_atlas(
             .and_then(|bib| object_sources.get(&(ShpImageKind::Object, bib.to_ascii_uppercase())))
             .and_then(Option::as_ref);
         match building_type_render_bounds(
-            main.as_ref().map(|source| source.data.as_ref()),
+            main.as_ref().map(|(found, _)| found.data.as_ref()),
             make,
-            bib.map(|source| source.data.as_ref()),
+            bib.map(|(found, _)| found.data.as_ref()),
         ) {
             Ok(bounds) => {
                 building_type_bounds.insert(type_id.clone(), bounds);
@@ -3067,11 +3080,10 @@ pub(crate) fn prepare_sprite_atlas(
                     .get(&(kind, key.type_id.to_ascii_uppercase()))
                     .map(String::as_str)
             };
-            // Object key collection already decoded this exact source for
-            // Infantry admission or Structure/Unit shadow-frame registration.
-            // Reuse it instead of decoding the same file a second time.
+            // Reuse the file already resolved during key collection, leaving
+            // pixel RLE decoding to the background raster worker.
             let mut source = match object_sources.remove(&(kind, key.type_id.to_string())) {
-                Some(decoded) => decoded.map(ShpRasterSource::Decoded),
+                Some(found) => found.map(|(f, _)| ShpRasterSource::Found(f)),
                 None => find_shp_source(
                     asset_manager,
                     &key.type_id,
@@ -3171,6 +3183,7 @@ pub(crate) fn prepare_sprite_atlas(
             building_type_bounds,
             shp_files,
             projectile_files,
+            covered_projectile_colors,
             new_objects,
             new_remaps,
             load_harvest_overlay,
@@ -3231,26 +3244,21 @@ struct ShpRasterKey {
     required: bool,
 }
 
-/// A type's SHP for the raster: decoded already by key collection, or found
-/// and decoded by the raster. None when it is missing or failed to decode.
+/// A type's SHP for the raster: resolved during key collection and decoded on
+/// the background raster worker. None when missing or failed to decode.
 enum ShpRasterSource {
-    Decoded(ShpSource),
     Found(FoundShp),
 }
 
 impl ShpRasterSource {
     fn clear_draw_offsets(&mut self) {
-        match self {
-            Self::Decoded(source) => source.draw_offsets = (0, 0),
-            Self::Found(found) => found.draw_offsets = (0, 0),
-        }
+        let Self::Found(found) = self;
+        found.draw_offsets = (0, 0);
     }
 
     fn decode(self) -> Option<ShpSource> {
-        match self {
-            Self::Decoded(source) => Some(source),
-            Self::Found(found) => found.decode(),
-        }
+        let Self::Found(found) = self;
+        found.decode()
     }
 }
 
@@ -3386,6 +3394,7 @@ pub(crate) struct ShpAtlasUpload {
     building_type_bounds: HashMap<String, [i32; 4]>,
     shp_files: HashMap<(ShpImageKind, String), String>,
     projectile_files: HashMap<String, (String, u16)>,
+    covered_projectile_colors: HashSet<HouseColorIndex>,
     new_objects: HashSet<(String, HouseColorIndex)>,
     new_remaps: HashSet<AnimRemapKey>,
     load_harvest_overlay: bool,
@@ -3465,6 +3474,7 @@ impl ShpAtlasUpload {
             building_type_bounds,
             shp_files,
             projectile_files,
+            covered_projectile_colors,
             new_objects,
             new_remaps,
             load_harvest_overlay,
@@ -3479,6 +3489,7 @@ impl ShpAtlasUpload {
         atlas.building_type_bounds = building_type_bounds;
         atlas.shp_files = shp_files;
         atlas.projectile_files = projectile_files;
+        atlas.covered_projectile_colors = covered_projectile_colors;
         for (type_id, color) in new_objects {
             atlas
                 .covered_objects
@@ -3515,13 +3526,7 @@ fn building_type_render_bounds(
     let canvas = ShpFile::canvas_size_from_bytes(main)?.map(|word| i32::from(word as i16));
     let mut accumulated = None;
     for source in [Some(main), buildup].into_iter().flatten() {
-        let count = ShpFile::frame_count_from_bytes(source)? as i16;
-        for frame in 0..count.max(0) {
-            crate::util::rect::union_native_draw_bounds(
-                &mut accumulated,
-                ShpFile::frame_bounds_from_bytes(source, frame as usize)?,
-            );
-        }
+        ShpFile::union_frame_bounds_from_bytes(source, &mut accumulated)?;
     }
     if let Some(bib) = bib {
         crate::util::rect::union_native_draw_bounds(
@@ -3533,6 +3538,167 @@ fn building_type_render_bounds(
     bounds[0] -= canvas[0] / 2;
     bounds[1] -= canvas[1] / 2;
     Ok(bounds)
+}
+
+/// Collect untouched `SharedBytes` handles (MIX `Arc<Mmap>` subranges) for all
+/// SHPs that an incremental [`prepare_sprite_atlas`] call will read on the main
+/// thread. Never dereferences mapped pages or reads loose files, so the caller
+/// can prefault cold disk pages on a background worker first.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collect_growth_prefault_sources(
+    entities: &crate::sim::entity_store::EntityStore,
+    asset_manager: &AssetManager,
+    theater_ext: &str,
+    theater_name: &str,
+    rules: Option<&RuleSet>,
+    art: Option<&ArtRegistry>,
+    house_colors: &HouseColorMap,
+    extra_building_types: &[&str],
+    additional_keys: &HashSet<ShpSpriteKey>,
+    existing: &SpriteAtlas,
+    interner: Option<&crate::sim::intern::StringInterner>,
+) -> Vec<SharedBytes> {
+    let mut out = Vec::new();
+    let mut seen_names: HashSet<String> = HashSet::new();
+    let mut push_candidates = |candidates: &[String]| {
+        for name in candidates {
+            if let Some(bytes) = asset_manager.get_archive_shared(name) {
+                if seen_names.insert(name.to_ascii_uppercase()) {
+                    out.push(bytes);
+                }
+                break;
+            }
+        }
+    };
+
+    let mut new_types: HashSet<&str> = HashSet::new();
+    for (type_id, color) in object_pairs(entities, house_colors, extra_building_types, interner) {
+        if !existing.covers_object(type_id, color) {
+            new_types.insert(type_id);
+        }
+    }
+
+    for type_id in new_types {
+        let object = rules.and_then(|r| r.object(type_id));
+        let rules_image: String = object
+            .map(|o| o.image.clone())
+            .unwrap_or_else(|| type_id.to_string());
+        let image: String = art
+            .map(|a| a.resolve_effective_image_id(type_id, &rules_image))
+            .unwrap_or_else(|| rules_image.to_uppercase());
+
+        let body_candidates = if object.is_some_and(|o| {
+            o.category == crate::rules::object_type::ObjectCategory::Building
+        }) {
+            art_data::building_body_shp_candidates(
+                art,
+                &rules_image,
+                &image,
+                theater_ext,
+                theater_name,
+            )
+        } else if let Some(object) = object {
+            object
+                .shp_image_loads()
+                .iter()
+                .flat_map(|load| load.shp_names(theater_ext, theater_name))
+                .collect()
+        } else {
+            art_data::object_shp_candidates(art, &image, theater_ext, theater_name)
+        };
+        push_candidates(&body_candidates);
+
+        if let Some(art_reg) = art {
+            if object.is_some_and(|o| {
+                o.category == crate::rules::object_type::ObjectCategory::Building
+            }) {
+                let make_candidates = buildup_shp_candidates(art_reg, rules, type_id, theater_name);
+                push_candidates(&make_candidates);
+            }
+            if let Some(entry) = art_reg.resolve_metadata_entry(type_id, &rules_image) {
+                if let Some(ref bib) = entry.bib_shape {
+                    let bib_upper = bib.to_ascii_uppercase();
+                    let bib_candidates = art_data::building_shp_names(&bib_upper, theater_name);
+                    push_candidates(&bib_candidates);
+                }
+                for door in entry.factory_door.names() {
+                    let upper = door.to_ascii_uppercase();
+                    let door_candidates = art_data::theater_shp_names(&upper, theater_name)
+                        .map(|name| format!("{name}.SHP"));
+                    push_candidates(&door_candidates);
+                }
+                let turret = object.and_then(art_data::shp_turret_anim_config);
+                for anim in entry.building_anims.iter().chain(turret.iter()) {
+                    let variants = [&anim.damaged_variant, &anim.garrisoned_variant];
+                    let anim_names = std::iter::once(anim.anim_type.as_str())
+                        .chain(variants.into_iter().flatten().map(|v| v.anim_type.as_str()));
+                    for anim_type in anim_names {
+                        let anim_image = art_reg.resolve_anim_image_id(anim_type);
+                        let anim_candidates = art_data::effect_shp_candidates(
+                            crate::rules::art_data::EffectImageKind::Animation,
+                            Some(art_reg),
+                            anim_type,
+                            &anim_image,
+                            theater_ext,
+                            theater_name,
+                        );
+                        push_candidates(&anim_candidates);
+                    }
+                }
+            }
+        }
+    }
+
+    for key in additional_keys {
+        if existing.entries.contains_key(key) || existing.unrenderable.contains(key) {
+            continue;
+        }
+        let kind = key.palette_context.image_kind();
+        let candidates = match kind {
+            ShpImageKind::Animation => {
+                effect_anim_shp_candidates(&key.type_id, art, theater_ext, theater_name)
+            }
+            ShpImageKind::Particle => {
+                let image = art.map_or_else(
+                    || key.type_id.to_string(),
+                    |a| a.resolve_effective_image_id(&key.type_id, &key.type_id),
+                );
+                art_data::effect_shp_candidates(
+                    art_data::EffectImageKind::Particle,
+                    art,
+                    &key.type_id,
+                    &image,
+                    theater_ext,
+                    theater_name,
+                )
+            }
+            ShpImageKind::Projectile => rules
+                .and_then(|r| r.projectile(key.type_id.as_str()))
+                .map(|p| projectile_shp_candidates(p, theater_ext, theater_name))
+                .unwrap_or_default(),
+            ShpImageKind::Object => {
+                let base = key
+                    .type_id
+                    .strip_suffix("_MAKE")
+                    .unwrap_or(key.type_id.as_str());
+                let object = rules.and_then(|r| r.object(base));
+                let rules_image = object
+                    .map(|o| o.image.clone())
+                    .unwrap_or_else(|| base.to_string());
+                let image = art
+                    .map(|a| a.resolve_effective_image_id(base, &rules_image))
+                    .unwrap_or_else(|| rules_image.to_uppercase());
+                art_data::object_shp_candidates(art, &image, theater_ext, theater_name)
+            }
+        };
+        push_candidates(&candidates);
+    }
+
+    if !existing.harvest_overlay_loaded && entities.values().any(|e| e.miner.is_some()) {
+        push_candidates(&["oregath.shp".to_string(), "OREGATH.SHP".to_string()]);
+    }
+
+    out
 }
 
 /// One type's decoded SHP and the draw offsets every key of it shares.
@@ -3569,6 +3735,7 @@ impl ShpSource {
 
 /// Resolve and decode the SHP a type's keys are drawn from
 /// ([`find_shp_source`], then [`FoundShp::decode`]).
+#[cfg(test)]
 fn load_shp_source(
     asset_manager: &AssetManager,
     type_id: &str,
@@ -3646,6 +3813,9 @@ fn find_shp_source(
     art: Option<&ArtRegistry>,
     kind: ShpImageKind,
 ) -> Option<FoundShp> {
+    if file.is_none() && type_id.trim().is_empty() {
+        return None;
+    }
     let candidates: Vec<String> = match file {
         Some(file) => vec![file.to_string()],
         None if kind == ShpImageKind::Animation => {

@@ -962,7 +962,10 @@ pub struct ScenarioSession {
     shared_house_sources: Vec<u8>,
     /// VERA mid-match join: dynamically admitted command senders (sender -> House index).
     /// Mutated exclusively at deterministic frame `F` boundaries via `JOIN`.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::sim::snapshot::migration::deserialize_omitting_mid_join_field"
+    )]
     dynamic_house_sources: BTreeMap<i8, u8>,
     /// Source-specific command authority admitted by the scenario launch.
     control_authority: ControlAuthority,
@@ -1126,7 +1129,10 @@ pub(crate) struct LocalViewIdentity {
     pub(crate) observer_sidebar: bool,
     /// VERA mid-match join: local sender ID awaiting its own `JOIN` frame `F`
     /// while replaying the match journal from seq 1. Local-only, never hashed.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::sim::snapshot::migration::deserialize_omitting_mid_join_field"
+    )]
     pub(crate) pending_mid_join_source: Option<i8>,
 }
 

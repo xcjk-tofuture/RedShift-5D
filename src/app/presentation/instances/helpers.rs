@@ -874,6 +874,48 @@ pub(crate) struct PassByWindow {
     bottom: f32,
 }
 
+/// Generous 2D isometric world-pixel bounding rectangle `[left, top, width, height]`
+/// covering everything visible to the active 3D camera (and the corner FPS 2D PiP
+/// when enabled). Replaces the unbounded `(-32768, -32768, 65536, 65536)` scan so
+/// huge 180x180 maps skip off-camera cells, overlays, buildings, and animations.
+pub(crate) fn viewport_3d_iso_rect(state: &AppState) -> [f32; 4] {
+    let cam_3d = &state.match_state.input.camera_3d;
+    let [tx, ty] = cam_3d.target_cell;
+    let (mid_x, mid_y) = crate::util::lepton::absolute_leptons_to_screen(
+        (tx * 256.0).round() as i32,
+        (ty * 256.0).round() as i32,
+        0,
+    );
+    let r_cells = if cam_3d.fps_active {
+        84.0_f32
+    } else {
+        (cam_3d.distance * 2.1 + 36.0).clamp(64.0, 145.0)
+    };
+    let half_w = (43.0 * r_cells).ceil();
+    let half_h = (22.0 * r_cells + 380.0).ceil();
+    let mut left = (mid_x - half_w).floor();
+    let mut top = (mid_y - half_h).floor();
+    let mut right = (mid_x + half_w).ceil();
+    let mut bottom = (mid_y + half_h).ceil();
+
+    if cam_3d.fps_active && cam_3d.fps_hud_radar_visible {
+        let rw_u = state.render_width().max(1);
+        let rh_u = state.render_height().max(1);
+        let (px, py) =
+            crate::app::input::camera_3d::pip_2d_camera_top_left(state, rw_u as f32, rh_u as f32);
+        let (sc_w, sc_h) = cam_3d.fps_pip_crop_size(rw_u, rh_u);
+        let pl = px + (rw_u - sc_w) as f32 * 0.5 - 128.0;
+        let pt = py + (rh_u - sc_h) as f32 * 0.5 - 128.0;
+        let pr = pl + sc_w as f32 + 256.0;
+        let pb = pt + sc_h as f32 + 256.0;
+        left = left.min(pl.floor());
+        top = top.min(pt.floor());
+        right = right.max(pr.ceil());
+        bottom = bottom.max(pb.ceil());
+    }
+    [left, top, (right - left).max(1.0), (bottom - top).max(1.0)]
+}
+
 impl PassByWindow {
     const MARGIN: f32 = 360.0 + super::shp::BUILDING_SLOT_WINDOW_SLACK;
 
@@ -911,12 +953,8 @@ impl PassByWindow {
         building_view: Option<crate::app::presentation::target_lines::TacticalViewport>,
     ) -> Self {
         if state.match_state.input.camera_3d.enabled {
-            return Self {
-                left: -100_000.0,
-                top: -100_000.0,
-                right: 100_000.0,
-                bottom: 100_000.0,
-            };
+            let [x, y, w, h] = viewport_3d_iso_rect(state);
+            return Self::around([[x, y, x + w, y + h]]);
         }
         let input = &state.match_state.input;
         let camera = [input.camera_x, input.camera_y];

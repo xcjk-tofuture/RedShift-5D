@@ -297,18 +297,22 @@ pub(super) fn build_world_instances(
     };
     let terrain_span = terrain_started.elapsed();
 
-    let saved_3d_cam = is_3d.then(|| {
+    let rect_3d = is_3d.then(|| instances::viewport_3d_iso_rect(state));
+    let saved_3d_cam = rect_3d.map(|[x, y, _, _]| {
         let cam = (
             state.match_state.input.camera_x,
             state.match_state.input.camera_y,
             state.match_state.input.zoom_level,
         );
-        state.match_state.input.camera_x = -32_768.0;
-        state.match_state.input.camera_y = -32_768.0;
+        state.match_state.input.camera_x = x;
+        state.match_state.input.camera_y = y;
         state.match_state.input.zoom_level = 1.0;
         cam
     });
-    let (obj_sw, obj_sh) = if is_3d { (65_536.0, 65_536.0) } else { (sw, sh) };
+    let (obj_sw, obj_sh) = match rect_3d {
+        Some([_, _, w, h]) => (w, h),
+        None => (sw, sh),
+    };
 
     // Map overlays and walls remain in the fixed per-cell draw plan. Terrain
     // objects join live Ground registrations below; low bridges (LOBRDG*) ride
@@ -347,7 +351,10 @@ pub(super) fn build_world_instances(
     );
     // High-bridge bodies read live CellClass bridge fields post-tick (NOT
     // OverlayGrid), then join the ordinary bodies in one native sweep.
-    instances::bridges::build_bridge_body_instances(state, obj_sw, obj_sh, &mut bodies);
+    // In 3D mode (without FPS 2D PiP), 3D renders bridges directly from cached bridge cells.
+    if !is_3d || fps_pip_active {
+        instances::bridges::build_bridge_body_instances(state, obj_sw, obj_sh, &mut bodies);
+    }
     let mut cell_bodies: Vec<SpriteInstance> = std::mem::take(
         &mut state
             .match_state
@@ -371,7 +378,9 @@ pub(super) fn build_world_instances(
     );
     // The shadow sweep keeps the same cell order; accepted pixels write Z.
     let mut bridge_body_shadow: Vec<SpriteInstance> = Vec::new();
-    instances::bridges::build_bridge_shadow_instances(state, &mut bridge_body_shadow);
+    if !is_3d || fps_pip_active {
+        instances::bridges::build_bridge_shadow_instances(state, &mut bridge_body_shadow);
+    }
 
     // In 3D mode (including FPS with PiP), keep the display/SHP plan unbounded (-32768..+32768)
     // so distant gas clouds, death anims, and fire/smoke effects are never culled to the PiP rect.
@@ -393,8 +402,10 @@ pub(super) fn build_world_instances(
         state.match_state.input.camera_x = px + (rw - sc_w) * 0.5;
         state.match_state.input.camera_y = py + (rh - sc_h) * 0.5;
         let smudges = build_smudge_instances(state, sc_w, sc_h);
-        state.match_state.input.camera_x = -32_768.0;
-        state.match_state.input.camera_y = -32_768.0;
+        if let Some([rx, ry, _, _]) = rect_3d {
+            state.match_state.input.camera_x = rx;
+            state.match_state.input.camera_y = ry;
+        }
         let cuts = smudges.cuts(&terrain.walk);
         (smudges.instances, cuts)
     } else {
@@ -504,8 +515,8 @@ pub(super) fn build_world_instances(
         .zip(state.match_state.sim_runtime.frame())
         .map(|(runtime, frame)| {
             let presentation = &state.match_state.match_presentation;
-            let (x, y, width, height) = if is_3d {
-                (0, 0, 65_536, 65_536)
+            let (x, y, width, height) = if let Some([_, _, w, h]) = rect_3d {
+                (0, 0, w.ceil() as u32, h.ceil() as u32)
             } else {
                 crate::app::input::camera::tactical_viewport_px(state)
             };
@@ -515,16 +526,16 @@ pub(super) fn build_world_instances(
                 sim: &runtime.simulation,
                 frame,
                 rules: &runtime.resources.rules,
-                camera: if is_3d {
-                    [-32_768.0, -32_768.0]
+                camera: if let Some([rx, ry, _, _]) = rect_3d {
+                    [rx, ry]
                 } else {
                     [
                         state.match_state.input.camera_x,
                         state.match_state.input.camera_y,
                     ]
                 },
-                render_size: if is_3d {
-                    [65_536, 65_536]
+                render_size: if let Some([_, _, w, h]) = rect_3d {
+                    [w.ceil() as u32, h.ceil() as u32]
                 } else {
                     [state.render_width(), state.render_height()]
                 },
@@ -575,6 +586,10 @@ pub(super) fn build_world_instances(
     // Every dynamic pose consumer, including Bullet46B0C0, has now populated
     // the shared pages; the draw passes encode them before the main pass.
 
+    let local_owner = crate::app::input::commands::preferred_local_owner_name(state);
+    // Pure 3D RTS mode draws all health bars and selection brackets in `view_3d_hud`
+    // and executes 0 2D object passes — skip building unused 2D brackets/status/glyphs.
+    if !is_3d || fps_pip_active {
     // Selection is read by its existing presentation producer; only parents
     // admitted by the Display/body plan receive commands. Native6D913C and
     //6D9153 run in that parent's slot, before its body at6D916C.
@@ -596,7 +611,6 @@ pub(super) fn build_world_instances(
     // storage order and atlas identity never determine their submission order.
     // The frame's cursor pick serves the group labels and every health bar:
     // both read the hover flag the cursor's action target sets.
-    let local_owner = crate::app::input::commands::preferred_local_owner_name(state);
     let hovered = crate::app::presentation::ui_overlays::health_hover_target(hover);
     let mut group_labels =
         build_control_group_status_instances(state, local_owner.as_deref(), hovered, sw, sh);
@@ -741,6 +755,7 @@ pub(super) fn build_world_instances(
                 status
             });
         }
+    }
     }
     instances::build_weapon_wave_instances(state, &mut planned_objects, display_order);
     if let Some(frame) = state.match_state.sim_runtime.frame() {

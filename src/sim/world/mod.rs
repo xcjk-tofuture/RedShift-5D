@@ -1249,6 +1249,10 @@ pub struct Simulation {
     /// Static meshes shared with the last local firing pose, never lockstep state.
     #[serde(skip)]
     pub(crate) fps_cover: std::sync::Arc<FpsCover>,
+    /// Transient cell batch collector during `house_blowup` so repeated deaths
+    /// coalesce their synchronous navigation rebuilds deterministically.
+    #[serde(skip)]
+    pub(crate) bulk_nav_defer: Option<Vec<(u16, u16)>>,
     /// Soviet/Yuri per-unit FPS mode state (Boris weapon toggle, virus
     /// clouds, Mastermind overload and Flying Disc hover timers).
     #[serde(skip)]
@@ -3004,8 +3008,108 @@ impl Simulation {
         )
     }
 
-    /// Keeps `substrate.occupancy` and `entity.lifecycle.cell_marked` consistent
-    /// after direct FPS position/layer changes (walk, takeoff, teleport, Magnetron lift).
+    /// Keeps `substrate.raw_cell_occupation` aligned with `substrate.occupancy`
+    /// on `(rx, ry)` for mobile categories moved directly by FPS controls.
+    /// Without this sync, `Find_Nearby_Passable_Cell` (e.g. unit-crate fallback)
+    /// sees the FPS actor's current cell as empty (`0x00`), returns that same
+    /// cell, fails `foot_can_enter` against `occupancy`, and discards the crate
+    /// unit into money while leaving stale raw bits on cells the actor left.
+    fn sync_fps_raw_cell_occupation(
+        &mut self,
+        rx: u16,
+        ry: u16,
+        category: Option<EntityCategory>,
+    ) {
+        use crate::sim::movement::locomotor::MovementLayer;
+        use crate::sim::occupancy::{
+            OBJECT_OCCUPATION_BIT, RawCellKey, VEHICLE_OCCUPATION_BIT,
+            infantry_raw_occupation_mask,
+        };
+        let sync_unit = category.is_none() || category == Some(EntityCategory::Unit);
+        let sync_infantry = category.is_none() || category == Some(EntityCategory::Infantry);
+        let sync_aircraft = category.is_none() || category == Some(EntityCategory::Aircraft);
+        if !sync_unit && !sync_infantry && !sync_aircraft {
+            return;
+        }
+        let has_terrain_prop = sync_aircraft
+            && self
+                .terrain_objects
+                .id_at((rx, ry))
+                .is_some_and(|tid| self.terrain_objects.get(tid).is_some_and(|o| o.is_live()));
+        for layer in [MovementLayer::Ground, MovementLayer::Bridge] {
+            let mut has_unit = false;
+            let mut has_aircraft = false;
+            let mut infantry_entries: Vec<(u8, InternedId)> = Vec::new();
+            if let Some(occ) = self.substrate.occupancy.get(rx, ry) {
+                for occupant in &occ.occupants {
+                    if occupant.layer != layer {
+                        continue;
+                    }
+                    let Some(ent) = self.substrate.entities.get(occupant.entity_id) else {
+                        continue;
+                    };
+                    match ent.category() {
+                        EntityCategory::Unit if sync_unit => has_unit = true,
+                        EntityCategory::Aircraft if sync_aircraft => has_aircraft = true,
+                        EntityCategory::Infantry if sync_infantry => {
+                            let coord = crate::sim::movement::ground_pose::position_world_coord(
+                                &ent.position,
+                            );
+                            let mask = infantry_raw_occupation_mask(
+                                crate::util::fixed_math::SimFixed::from_num(
+                                    coord.x.rem_euclid(256),
+                                ),
+                                crate::util::fixed_math::SimFixed::from_num(
+                                    coord.y.rem_euclid(256),
+                                ),
+                            );
+                            infantry_entries.push((mask, ent.owner()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let raw = &mut self.substrate.raw_cell_occupation;
+            if sync_unit {
+                match (has_unit, layer) {
+                    (true, MovementLayer::Ground) => {
+                        raw.mark_ground(rx, ry, VEHICLE_OCCUPATION_BIT)
+                    }
+                    (true, MovementLayer::Bridge) => raw.mark_deck(rx, ry, VEHICLE_OCCUPATION_BIT),
+                    (false, MovementLayer::Ground) => {
+                        raw.clear_ground(rx, ry, VEHICLE_OCCUPATION_BIT)
+                    }
+                    (false, MovementLayer::Bridge) => {
+                        raw.clear_deck(rx, ry, VEHICLE_OCCUPATION_BIT)
+                    }
+                    _ => {}
+                }
+            }
+            if sync_infantry {
+                raw.write_occupant(RawCellKey::Real(rx, ry), layer, 0x1F, None, false);
+                for (mask, owner) in infantry_entries {
+                    raw.write_occupant(RawCellKey::Real(rx, ry), layer, mask, Some(owner), true);
+                }
+            }
+            if sync_aircraft {
+                match (has_aircraft, layer) {
+                    (true, MovementLayer::Ground) => raw.mark_ground(rx, ry, OBJECT_OCCUPATION_BIT),
+                    (true, MovementLayer::Bridge) => raw.mark_deck(rx, ry, OBJECT_OCCUPATION_BIT),
+                    (false, MovementLayer::Ground) if !has_terrain_prop => {
+                        raw.clear_ground(rx, ry, OBJECT_OCCUPATION_BIT)
+                    }
+                    (false, MovementLayer::Bridge) => {
+                        raw.clear_deck(rx, ry, OBJECT_OCCUPATION_BIT)
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Keeps `substrate.occupancy`, `substrate.raw_cell_occupation`, and
+    /// `entity.lifecycle.cell_marked` consistent after direct FPS position/layer
+    /// changes (walk, takeoff, teleport, Magnetron lift).
     /// Airborne entities (`entity_layer != GROUND`) must never occupy cell lists,
     /// otherwise `foot_mark_remove` skips them on retirement and crashes cell blocker queries.
     fn sync_fps_entity_occupancy(&mut self, id: u64, old_rx: u16, old_ry: u16) {
@@ -3016,6 +3120,7 @@ impl Simulation {
             cell_marked,
             desired_layer,
             sub_cell,
+            category,
             insertion,
             alive,
         )) = self.substrate.entities.get(id).map(|e| {
@@ -3037,6 +3142,7 @@ impl Simulation {
                 e.lifecycle.cell_marked(),
                 desired,
                 sub,
+                e.category(),
                 crate::sim::occupancy::CellListInsertion::from_category(e.category()),
                 e.lifecycle.object_alive() && !e.lifecycle.in_limbo(),
             )
@@ -3053,6 +3159,7 @@ impl Simulation {
                 id,
                 crate::sim::movement::locomotor::MovementLayer::Bridge,
             );
+            self.sync_fps_raw_cell_occupation(old_rx, old_ry, None);
             return;
         };
 
@@ -3071,6 +3178,10 @@ impl Simulation {
                     id,
                     crate::sim::movement::locomotor::MovementLayer::Bridge,
                 );
+            }
+            self.sync_fps_raw_cell_occupation(old_rx, old_ry, Some(category));
+            if (new_rx, new_ry) != (old_rx, old_ry) {
+                self.sync_fps_raw_cell_occupation(new_rx, new_ry, Some(category));
             }
             // Keep live airborne entities marked (`cell_marked == true`)! Native RA2
             // `is_high_flying` (`Object5F6B90`) requires `cell_marked && height >= 208`;
@@ -3102,6 +3213,7 @@ impl Simulation {
                         .any(|o| o.entity_id == id && o.layer != target_layer)
             });
         if already_at_target {
+            self.sync_fps_raw_cell_occupation(new_rx, new_ry, Some(category));
             return;
         }
         for (rx, ry) in [(old_rx, old_ry), (new_rx, new_ry)] {
@@ -3121,6 +3233,10 @@ impl Simulation {
         self.substrate
             .occupancy
             .add(new_rx, new_ry, id, target_layer, sub_cell, insertion);
+        self.sync_fps_raw_cell_occupation(old_rx, old_ry, Some(category));
+        if (new_rx, new_ry) != (old_rx, old_ry) {
+            self.sync_fps_raw_cell_occupation(new_rx, new_ry, Some(category));
+        }
     }
 
     /// Deprecated FPS chrono adapter kept as a thin delegate: the single

@@ -56,10 +56,44 @@ impl HudEntityAnchor {
         self.selected
             || self.attacked_recently
             || aimed
-            || self.garrison.is_some_and(|(cur, _)| cur > 0)
             || (self.is_friendly && self.dist_to_focus <= 38.0)
             || self.dist_to_focus <= (if fps { 20.0 } else { 16.0 })
             || (self.hp_bar.is_some_and(|(ratio, _)| ratio < 0.999) && self.dist_to_focus <= 28.0)
+    }
+
+    fn show_world_hp_for_mode(
+        &self,
+        mode: crate::ui::main_menu_dialogs::options::HealthBarMode,
+        nearby: bool,
+        player_target: bool,
+        aimed: bool,
+        fps: bool,
+        cam_distance: f32,
+    ) -> bool {
+        if self.selected || player_target {
+            return true;
+        }
+        if fps {
+            return self.show_world_hp(nearby, false, aimed, true);
+        }
+        use crate::ui::main_menu_dialogs::options::HealthBarMode;
+        match mode {
+            HealthBarMode::Always => {
+                aimed || (cam_distance <= 72.0 && self.dist_to_focus <= 48.0)
+            }
+            HealthBarMode::AlwaysExceptFull => {
+                let damaged = self.hp_bar.is_some_and(|(ratio, _)| ratio < 0.999)
+                    || self.attacked_recently;
+                aimed || (damaged && cam_distance <= 65.0 && self.dist_to_focus <= 44.0)
+            }
+            HealthBarMode::Vanilla => {
+                if !nearby || cam_distance > 52.0 {
+                    false
+                } else {
+                    self.show_world_hp(true, false, aimed, false)
+                }
+            }
+        }
     }
 }
 
@@ -67,6 +101,7 @@ impl HudEntityAnchor {
 mod health_bar_tests {
     use super::HudEntityAnchor;
     use crate::render::world_3d_fx::Vfx3dState;
+    use crate::ui::main_menu_dialogs::options::HealthBarMode;
 
     #[test]
     fn nearby_hp_off_ignores_hover_and_bystander_damage_but_keeps_personal_targets() {
@@ -85,6 +120,28 @@ mod health_bar_tests {
         assert!(!anchor.show_world_hp(false, fx.was_player_target(9, 6.), false, false));
         anchor.selected = true;
         assert!(anchor.show_world_hp(false, false, false, false));
+    }
+
+    #[test]
+    fn garrisoned_status_follows_health_bar_mode_and_zoom_out() {
+        let mut anchor = HudEntityAnchor {
+            stable_id: 42, cx: 0., cz: 0., ground_y: 0., max_y: 1., fw: 2, fh: 2,
+            house_rgb: [1.; 3], fog_visible: true, selected: false,
+            hp_bar: Some((1.0, [0., 1., 0.])), garrison: Some((1, 5)), is_friendly: true,
+            attacked_recently: false, dist_to_focus: 10.,
+        };
+        // Vanilla + nearby off hides unselected garrisoned units/buildings.
+        assert!(!anchor.show_world_hp_for_mode(HealthBarMode::Vanilla, false, false, false, false, 30.0));
+        // Zoomed far out in Vanilla hides unselected garrisoned units/buildings even when nearby is on.
+        assert!(!anchor.show_world_hp_for_mode(HealthBarMode::Vanilla, true, false, false, false, 60.0));
+        // AlwaysExceptFull hides full-HP garrisoned units.
+        assert!(!anchor.show_world_hp_for_mode(HealthBarMode::AlwaysExceptFull, true, false, false, false, 30.0));
+        // Always shows within zoom threshold, and hides when zoomed far out.
+        assert!(anchor.show_world_hp_for_mode(HealthBarMode::Always, false, false, false, false, 30.0));
+        assert!(!anchor.show_world_hp_for_mode(HealthBarMode::Always, false, false, false, false, 80.0));
+        // Selecting always shows regardless of mode or zoom.
+        anchor.selected = true;
+        assert!(anchor.show_world_hp_for_mode(HealthBarMode::Vanilla, false, false, false, false, 90.0));
     }
 }
 
@@ -239,6 +296,158 @@ impl ScreenHud {
         push_ndc_rect(verts, self.viewport_rect, x0, y0, x1, y1, ndc_z, col);
     }
 
+    fn project_world_unclipped(&self, world: Vec3) -> Option<[f32; 2]> {
+        let clip = self.view_proj * glam::Vec4::new(world.x, world.y, world.z, 1.0);
+        if clip.w <= 0.08 {
+            return None;
+        }
+        let ndc_x = clip.x / clip.w;
+        let ndc_y = clip.y / clip.w;
+        let vx0 = self.viewport_rect[0] as f32;
+        let vy0 = self.viewport_rect[1] as f32;
+        let vw = self.viewport_rect[2].max(1) as f32;
+        let vh = self.viewport_rect[3].max(1) as f32;
+        Some([
+            vx0 + (ndc_x * 0.5 + 0.5) * vw,
+            vy0 + (0.5 - ndc_y * 0.5) * vh,
+        ])
+    }
+
+    fn clip_segment_to_viewport(&self, a: [f32; 2], b: [f32; 2]) -> Option<([f32; 2], [f32; 2])> {
+        let min_x = self.viewport_rect[0] as f32 - 8.0;
+        let min_y = self.viewport_rect[1] as f32 - 8.0;
+        let max_x = self.viewport_rect[0] as f32 + self.viewport_rect[2].max(1) as f32 + 8.0;
+        let max_y = self.viewport_rect[1] as f32 + self.viewport_rect[3].max(1) as f32 + 8.0;
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let mut t0 = 0.0_f32;
+        let mut t1 = 1.0_f32;
+        for (p, q) in [
+            (-dx, a[0] - min_x),
+            (dx, max_x - a[0]),
+            (-dy, a[1] - min_y),
+            (dy, max_y - a[1]),
+        ] {
+            if p.abs() < 1e-6 {
+                if q < 0.0 {
+                    return None;
+                }
+            } else {
+                let r = q / p;
+                if p < 0.0 {
+                    if r > t1 { return None; }
+                    t0 = t0.max(r);
+                } else {
+                    if r < t0 { return None; }
+                    t1 = t1.min(r);
+                }
+            }
+        }
+        Some((
+            [a[0] + dx * t0, a[1] + dy * t0],
+            [a[0] + dx * t1, a[1] + dy * t1],
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn line_px(
+        &self,
+        verts: &mut Vec<FxVertex3D>,
+        a: [f32; 2],
+        b: [f32; 2],
+        half_width: f32,
+        ndc_z: f32,
+        col: [f32; 4],
+    ) {
+        let Some((a, b)) = self.clip_segment_to_viewport(a, b) else {
+            return;
+        };
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 0.5 {
+            return;
+        }
+        let nx = (-dy / len) * half_width;
+        let ny = (dx / len) * half_width;
+        let p0 = screen_to_ndc(self.viewport_rect, a[0] - nx, a[1] - ny, ndc_z);
+        let p1 = screen_to_ndc(self.viewport_rect, a[0] + nx, a[1] + ny, ndc_z);
+        let p2 = screen_to_ndc(self.viewport_rect, b[0] + nx, b[1] + ny, ndc_z);
+        let p3 = screen_to_ndc(self.viewport_rect, b[0] - nx, b[1] - ny, ndc_z);
+        let norm = [0.0, 1.0, 0.0];
+        let uv = [0.0, -10.0];
+        let v0 = FxVertex3D { pos: p0.to_array(), normal: norm, uv, color: col };
+        let v1 = FxVertex3D { pos: p1.to_array(), normal: norm, uv, color: col };
+        let v2 = FxVertex3D { pos: p2.to_array(), normal: norm, uv, color: col };
+        let v3 = FxVertex3D { pos: p3.to_array(), normal: norm, uv, color: col };
+        verts.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dashed_line_px(
+        &self,
+        verts: &mut Vec<FxVertex3D>,
+        a: [f32; 2],
+        b: [f32; 2],
+        half_width: f32,
+        dash_px: f32,
+        gap_px: f32,
+        phase_px: f32,
+        ndc_z: f32,
+        col: [f32; 4],
+    ) {
+        let Some((a, b)) = self.clip_segment_to_viewport(a, b) else {
+            return;
+        };
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 0.5 {
+            return;
+        }
+        let period = (dash_px + gap_px).max(2.0);
+        let ux = dx / len;
+        let uy = dy / len;
+        let mut t = -phase_px.rem_euclid(period);
+        while t < len {
+            let s0 = t.max(0.0);
+            let s1 = (t + dash_px).min(len);
+            if s1 > s0 + 0.5 {
+                self.line_px(
+                    verts,
+                    [a[0] + ux * s0, a[1] + uy * s0],
+                    [a[0] + ux * s1, a[1] + uy * s1],
+                    half_width,
+                    ndc_z,
+                    col,
+                );
+            }
+            t += period;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn outline_px(
+        &self,
+        verts: &mut Vec<FxVertex3D>,
+        cx: f32,
+        cy: f32,
+        size: f32,
+        thickness: f32,
+        ndc_z: f32,
+        col: [f32; 4],
+    ) {
+        let h = size * 0.5;
+        let x0 = (cx - h).round();
+        let y0 = (cy - h).round();
+        let x1 = x0 + size;
+        let y1 = y0 + size;
+        self.rect(verts, x0, y0, x1, y0 + thickness, ndc_z, col);
+        self.rect(verts, x0, y1 - thickness, x1, y1, ndc_z, col);
+        self.rect(verts, x0, y0, x0 + thickness, y1, ndc_z, col);
+        self.rect(verts, x1 - thickness, y0, x1, y1, ndc_z, col);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn text(
         &self,
@@ -381,6 +590,7 @@ pub(super) fn append_3d_tactical_aids(
     cam_forward: Vec3,
     now_secs: f64,
     fps_unit_id: Option<u64>,
+    drag_rect_opt: Option<(f32, f32, f32, f32)>,
     entity_anchors: &[HudEntityAnchor],
     fx_solid_verts: &mut Vec<FxVertex3D>,
     fx_add_verts: &mut Vec<FxVertex3D>,
@@ -388,8 +598,31 @@ pub(super) fn append_3d_tactical_aids(
     hud_add_verts: &mut Vec<FxVertex3D>,
     badges: &mut Badges3d2d,
 ) {
+    // Always draw the 3D box-selection marquee in screen-space HUD (never fog-clipped or post-distorted).
+    if let Some((b_min_x, b_min_y, b_max_x, b_max_y)) = drag_rect_opt {
+        let vx0 = viewport_rect[0] as f32;
+        let vy0 = viewport_rect[1] as f32;
+        let vx1 = vx0 + viewport_rect[2].max(1) as f32;
+        let vy1 = vy0 + viewport_rect[3].max(1) as f32;
+        let x0 = b_min_x.min(b_max_x).clamp(vx0, vx1);
+        let x1 = b_min_x.max(b_max_x).clamp(vx0, vx1);
+        let y0 = b_min_y.min(b_max_y).clamp(vy0, vy1);
+        let y1 = b_min_y.max(b_max_y).clamp(vy0, vy1);
+        if x1 > x0 && y1 > y0 {
+            let fill_col = [0.22_f32, 0.90, 0.38, 0.14];
+            let edge_col = [0.36_f32, 1.0, 0.48, 0.94];
+            let b = 2.0_f32;
+            push_ndc_rect(hud_solid_verts, viewport_rect, x0, y0, x1, y1, 0.16, fill_col);
+            push_ndc_rect(hud_solid_verts, viewport_rect, x0, y0, x1, (y0 + b).min(y1), 0.15, edge_col);
+            push_ndc_rect(hud_solid_verts, viewport_rect, x0, (y1 - b).max(y0), x1, y1, 0.15, edge_col);
+            push_ndc_rect(hud_solid_verts, viewport_rect, x0, y0, (x0 + b).min(x1), y1, 0.15, edge_col);
+            push_ndc_rect(hud_solid_verts, viewport_rect, (x1 - b).max(x0), y0, x1, y1, 0.15, edge_col);
+        }
+    }
     let presentation = &state.match_state.match_presentation;
     let fps_active = state.match_state.input.camera_3d.fps_active;
+    let cam_distance = state.match_state.input.camera_3d.distance;
+    let health_bar_mode = state.health_bar_mode();
     let nearby_hp = state.persistence.options_profile.pilot.nearby_hp != 0;
     let Some(sim_pres) = state.match_state.sim_runtime.presentation() else {
         if fps_active {
@@ -727,52 +960,67 @@ pub(super) fn append_3d_tactical_aids(
                     && top_px[0] <= viewport_rect[0] as f32 + viewport_rect[2].max(1) as f32 + 36.0
                     && top_px[1] >= viewport_rect[1] as f32 - 24.0
                     && top_px[1] <= viewport_rect[1] as f32 + viewport_rect[3].max(1) as f32 + 36.0;
-                // Show own units' health bars (including full HP) and nearby visible entities in current view
+                // Unified screen-space Health + Garrison/Transport Status Bar
+                // (obeys HealthBarMode, PilotNearbyHp, selection, and camera zoom).
                 let mut bar_right_opt = None;
                 let mut bar_left_top = None;
-                let mut garrison_row_y = stack_y;
+                let focused = anchor.selected || anchor.attacked_recently || is_aimed;
                 if let Some((hp_ratio, hp_col)) = anchor.hp_bar {
-                    let has_occupied_garrison = anchor.garrison.is_some_and(|(cur, _)| cur > 0);
                     let player_target = !nearby_hp && state.renderer.world_3d_renderer.as_ref()
                         .is_some_and(|world| world.vfx.was_player_target(id, now_secs));
                     let show_hp = !is_fps_1p_self
                         && in_screen
-                        && anchor.show_world_hp(nearby_hp, player_target, is_aimed, fps_active);
+                        && anchor.show_world_hp_for_mode(
+                            health_bar_mode,
+                            nearby_hp,
+                            player_target,
+                            is_aimed,
+                            fps_active,
+                            cam_distance,
+                        );
                     if show_hp {
-                        let focused = anchor.selected || anchor.attacked_recently || is_aimed || player_target;
+                        let bar_focused = focused || player_target;
+                        let garrison_strip = anchor
+                            .garrison
+                            .filter(|&(occ_cur, occ_max)| occ_max > 0 && (occ_cur > 0 || bar_focused));
+                        let has_strip = garrison_strip.is_some();
                         let side = crate::app::presentation::ui_overlays::bar_side(sim, entity, viewer_id);
-                        let alpha = if focused || has_occupied_garrison { 0.98 } else { 0.78 };
-                        let bg_alpha = if focused || has_occupied_garrison { 0.95 } else { 0.80 };
+                        let alpha = if bar_focused { 0.98 } else { 0.80 };
+                        let bg_alpha = if bar_focused { 0.95 } else { 0.82 };
                         let bar_w = match cat {
                             EntityCategory::Infantry => 22.0,
                             EntityCategory::Structure => {
                                 let span = f32::from(anchor.fw.max(anchor.fh).max(1));
                                 (span * 11.0).clamp(30.0, 56.0)
                             }
-                            _ => 30.0,
+                            _ => if has_strip { 34.0 } else { 30.0 },
                         };
-                        let bar_h = if focused || has_occupied_garrison { 4.5 } else { 3.5 };
+                        let hp_h = if bar_focused { 4.5 } else { 3.5 };
+                        let strip_h = if has_strip { 3.5 } else { 0.0 };
+                        let total_h = if has_strip { hp_h + 1.0 + strip_h } else { hp_h };
                         let x0 = (sx - bar_w * 0.5).round();
                         let x1 = x0 + bar_w;
-                        let y0 = (stack_y - bar_h).round();
-                        let y1 = y0 + bar_h;
+                        let y0 = (stack_y - total_h).round();
+                        let hp_y1 = y0 + hp_h;
+                        let y1 = y0 + total_h;
                         let border_col = if anchor.selected {
                             [1.0, 0.96, 0.62, 0.90]
                         } else if let Some(side) = side {
                             let [r,g,b] = side.tint();
-                            [r, g, b, if focused { 1.0 } else { 0.87 }]
+                            [r, g, b, if bar_focused { 1.0 } else { 0.87 }]
                         } else {
                             [0.03, 0.04, 0.06, bg_alpha]
                         };
+                        // Single unified frame wrapping both HP row and integrated passenger/garrison strip
                         screen_hud.rect(hud_solid_verts, x0 - 1.0, y0 - 1.0, x1 + 1.0, y1 + 1.0, 0.246, border_col);
-                        screen_hud.rect(hud_solid_verts, x0, y0, x1, y1, 0.242, [0.06, 0.08, 0.11, bg_alpha]);
+                        screen_hud.rect(hud_solid_verts, x0, y0, x1, y1, 0.242, [0.05, 0.07, 0.10, bg_alpha]);
                         let swatch_w = 4.0;
                         screen_hud.rect(
                             hud_solid_verts,
                             x0,
                             y0,
                             x0 + swatch_w,
-                            y1,
+                            hp_y1,
                             0.236,
                             [anchor.house_rgb[0], anchor.house_rgb[1], anchor.house_rgb[2], alpha],
                         );
@@ -784,10 +1032,44 @@ pub(super) fn append_3d_tactical_aids(
                             track_x0,
                             y0,
                             track_x0 + fill_w,
-                            y1,
+                            hp_y1,
                             0.232,
                             [hp_col[0], hp_col[1], hp_col[2], alpha],
                         );
+                        // Integrated garrison / transport passenger pip row inside the same bar frame
+                        if let Some((occ_cur, occ_max)) = garrison_strip {
+                            let slots = usize::from(occ_max.max(occ_cur).min(10)).max(1);
+                            let filled = (usize::from(occ_cur) * slots)
+                                .div_ceil(usize::from(occ_max))
+                                .min(slots);
+                            let pip_y0 = hp_y1 + 1.0;
+                            let pip_y1 = y1;
+                            let gap = if slots >= 8 { 1.0 } else { 1.5 };
+                            let sw = ((bar_w - gap * slots.saturating_sub(1) as f32) / slots as f32).max(1.0);
+                            let [r, g, b] = anchor.house_rgb;
+                            for i in 0..slots {
+                                let left = x0 + i as f32 * (sw + gap);
+                                let color = if i < filled {
+                                    [r, g, b, alpha]
+                                } else {
+                                    [0.14, 0.17, 0.22, bg_alpha * 0.9]
+                                };
+                                screen_hud.rect(hud_solid_verts, left, pip_y0, left + sw, pip_y1, 0.230, color);
+                            }
+                            if occ_cur > 0 && bar_focused {
+                                screen_hud.text(
+                                    hud_solid_verts,
+                                    hud_add_verts,
+                                    &format!("{occ_cur}/{occ_max}"),
+                                    sx,
+                                    y1 + 5.5,
+                                    1.1,
+                                    0.226,
+                                    0.220,
+                                    [r, g, b, 0.96],
+                                );
+                            }
+                        }
                         if let Some(side) = side {
                             crate::app::presentation::ui_overlays::relation_tab(side, |x,y,w,h,[r,g,b]| {
                                 let tx = x0 - 6. + x;
@@ -796,58 +1078,12 @@ pub(super) fn append_3d_tactical_aids(
                                     [r, g, b, 1.]);
                             });
                         }
-                        garrison_row_y = y1 + 2.0;
                         bar_right_opt = Some((x1 + 9.0, (y0 + y1) * 0.5));
-                        bar_left_top = Some((x0, y0));
-                        stack_y -= 12.0;
+                        bar_left_top = Some((x0, (y0 + y1) * 0.5));
+                        stack_y = y0 - 7.0;
                     }
                 }
                 // Authentic 2D Veterancy Insignia (`PIPS.SHP` 14/15/19 or custom mod SHP)
-                let focused = anchor.selected || anchor.attacked_recently || is_aimed;
-                if !is_fps_1p_self && in_screen
-                    && let Some((occ_cur, occ_max)) = anchor.garrison
-                    && occ_max > 0
-                    && (occ_cur > 0 || focused)
-                {
-                    let slots = usize::from(occ_max.max(occ_cur).min(10)).max(1);
-                    let filled = (usize::from(occ_cur) * slots)
-                        .div_ceil(usize::from(occ_max))
-                        .min(slots);
-                    let width = (f32::from(anchor.fw.max(anchor.fh)) * 11.0).clamp(32.0, 56.0);
-                    let x0 = (sx - width * 0.5).round();
-                    let x1 = x0 + width;
-                    let y0 = garrison_row_y;
-                    let y1 = y0 + 4.0;
-                    screen_hud.rect(
-                        hud_solid_verts,
-                        x0 - 1.0, y0 - 1.0, x1 + 1.0, y1 + 1.0, 0.245,
-                        [0.03, 0.04, 0.06, 0.94],
-                    );
-                    let gap = if slots >= 8 { 1.0 } else { 1.5 };
-                    let sw = (width - gap * slots.saturating_sub(1) as f32) / slots as f32;
-                    let [r, g, b] = anchor.house_rgb;
-                    for i in 0..slots {
-                        let left = x0 + i as f32 * (sw + gap);
-                        let color = if i < filled { [r, g, b, 0.96] } else { [0.14, 0.17, 0.22, 0.9] };
-                        screen_hud.rect(hud_solid_verts, left, y0, left + sw, y1, 0.230, color);
-                    }
-                    if occ_cur > 0 {
-                        screen_hud.text(
-                            hud_solid_verts,
-                            hud_add_verts,
-                            &format!("{occ_cur}/{occ_max}"),
-                            sx,
-                            y1 + 5.5,
-                            1.2,
-                            0.226,
-                            0.220,
-                            [r, g, b, 0.96],
-                        );
-                    }
-                    if bar_left_top.is_none() {
-                        stack_y -= 12.0;
-                    }
-                }
                 if anchor.is_friendly || focused {
                     if let Some((vx, vy)) = bar_right_opt {
                         push_2d_rank(badges, entity, focused, vx, vy);
@@ -954,7 +1190,7 @@ pub(super) fn append_3d_tactical_aids(
                     stack_y -= 18.;
                 }
 
-                // 3) Status Markers: Green wrench to LEFT of health bar for repair (no 2D animated SHP),
+                // 3) Status Markers: Crisp contoured mechanic's wrench to LEFT of health bar for repair,
                 //    plus POWEROFF.SHP / BOMBCURS.SHP above entity
                 let repairing = crate::app::presentation::ui_overlays::repair_wrench_admitted(
                     sim,
@@ -962,45 +1198,55 @@ pub(super) fn append_3d_tactical_aids(
                     Some(rules),
                     local_owner_str,
                 );
-                if repairing {
-                    let (wx_right, wy_top) = bar_left_top.unwrap_or((sx - 10.0, stack_y - 6.0));
-                    let bx0 = wx_right - 13.0;
-                    let by0 = wy_top - 3.0;
-                    screen_hud.rect(
-                        hud_solid_verts,
-                        bx0 - 1.0,
-                        by0 - 1.0,
-                        bx0 + 10.0,
-                        by0 + 10.0,
-                        0.244,
-                        [0.03, 0.05, 0.07, 0.88],
-                    );
-                    const WRENCH_PIXELS: [u16; 9] = [
-                        0b000010100,
-                        0b000111110,
-                        0b000110010,
-                        0b000111100,
-                        0b000110000,
-                        0b001100000,
-                        0b011000000,
-                        0b110000000,
-                        0b100000000,
+                if repairing && in_screen && !is_fps_1p_self {
+                    // 13x13 diagonal open-end + ring-end mechanic's wrench silhouette
+                    const WRENCH_W: usize = 13;
+                    const WRENCH_PIXELS: [u16; 13] = [
+                        0b0000000111000, // upper open jaw tip
+                        0b0000001111000, // upper open jaw
+                        0b0000011100000, // open jaw throat (45-deg C notch)
+                        0b0000011100011, // jaw spine + lower jaw tip
+                        0b0000011110111, // jaw base + lower jaw
+                        0b0000011111111, // wrench head / neck
+                        0b0000111111100, // tapered neck
+                        0b0001111000000, // diagonal handle
+                        0b0011110000000, // diagonal handle
+                        0b0111100000000, // diagonal handle
+                        0b1111000000000, // lower handle
+                        0b1011000000000, // box-end ring with eye hole
+                        0b0110000000000, // ring-end bottom
                     ];
-                    let wcol = [0.18, 0.96, 0.42, 0.98];
-                    for (ry, &mask) in WRENCH_PIXELS.iter().enumerate() {
-                        for rx in 0..9 {
-                            if (mask & (1 << (8 - rx))) != 0 {
-                                let px0 = bx0 + rx as f32;
-                                let py0 = by0 + ry as f32;
-                                screen_hud.rect(
-                                    hud_solid_verts,
-                                    px0,
-                                    py0,
-                                    px0 + 1.0,
-                                    py0 + 1.0,
-                                    0.230,
-                                    wcol,
-                                );
+                    let bit_set = |x: isize, y: isize| -> bool {
+                        if x < 0 || y < 0 || x >= WRENCH_W as isize || y >= WRENCH_PIXELS.len() as isize {
+                            return false;
+                        }
+                        (WRENCH_PIXELS[y as usize] & (1 << (WRENCH_W - 1 - x as usize))) != 0
+                    };
+                    let (wx_right, wy_mid) = bar_left_top.unwrap_or((sx - 8.0, stack_y - 6.0));
+                    let bx0 = (wx_right - 16.0).round();
+                    let by0 = (wy_mid - (WRENCH_PIXELS.len() as f32 * 0.5)).round();
+                    let pulse = 0.88 + 0.12 * (time_f * 5.0).sin();
+                    let outline_col = [0.02, 0.05, 0.04, 0.94];
+                    let body_col = [0.16 * pulse, 0.92 * pulse, 0.44 * pulse, 0.98];
+                    let hi_col = [0.68, 1.0, 0.78, 0.98];
+                    for ry in -1..=(WRENCH_PIXELS.len() as isize) {
+                        for rx in -1..=(WRENCH_W as isize) {
+                            let px0 = bx0 + rx as f32;
+                            let py0 = by0 + ry as f32;
+                            if bit_set(rx, ry) {
+                                // Subtle upper-left metallic bevel highlight
+                                let col = if !bit_set(rx - 1, ry) && !bit_set(rx, ry - 1) {
+                                    hi_col
+                                } else {
+                                    body_col
+                                };
+                                screen_hud.rect(hud_solid_verts, px0, py0, px0 + 1.0, py0 + 1.0, 0.230, col);
+                            } else if bit_set(rx - 1, ry)
+                                || bit_set(rx + 1, ry)
+                                || bit_set(rx, ry - 1)
+                                || bit_set(rx, ry + 1)
+                            {
+                                screen_hud.rect(hud_solid_verts, px0, py0, px0 + 1.0, py0 + 1.0, 0.244, outline_col);
                             }
                         }
                     }
@@ -1611,6 +1857,19 @@ pub(super) fn append_3d_tactical_aids(
             }
         }
     }
+
+    // Z-Key Waypoint Planning Mode & Ferry Order Lines / Markers / Pointers in 3D mode
+    // (drawn in unoccluded screen-space HUD so lines never clip under terrain, fog or mc_post!)
+    append_3d_planning_and_ferry_lines(
+        state,
+        sim,
+        frame,
+        rules,
+        live_terrain,
+        &screen_hud,
+        now_secs,
+        hud_solid_verts,
+    );
 
     // Screen-projected Floating Enemy Hit Damage Popups ("-35", "-120") in BOTH 3D RTS & FPS modes
     if state.match_state.input.camera_3d.damage_popups_enabled
@@ -4015,6 +4274,268 @@ fn append_fps_crosshair(
 
     // Bottom-Center FPS Cockpit removed when stacked into the Bottom-Left unit card to avoid overlap.
     let _ = (cockpit_hp, cockpit_label);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_3d_planning_and_ferry_lines(
+    state: &AppState,
+    sim: &crate::sim::world::Simulation,
+    frame: &PresentationFrame,
+    rules: &crate::rules::ruleset::RuleSet,
+    live_terrain: Option<&ResolvedTerrainGrid>,
+    screen_hud: &ScreenHud,
+    now_secs: f64,
+    hud_solid_verts: &mut Vec<FxVertex3D>,
+) {
+    let phase_px = (now_secs as f32) * 24.0;
+    let house_line_rgba = |owner: crate::sim::intern::InternedId, bright: bool| -> [f32; 4] {
+        let name = sim.interner().resolve(owner);
+        let idx = state
+            .match_state
+            .match_presentation
+            .house_color_map
+            .get(name)
+            .copied()
+            .unwrap_or(crate::rules::house_colors::NO_REMAP);
+        let rgb = house_color_rgb(&rules.house_color_ramps, idx);
+        let c = if bright {
+            crate::render::native_surface_format::interpolate_rgb8(rgb, [255; 3], 100)
+        } else {
+            crate::render::native_surface_format::interpolate_rgb8(rgb, [0; 3], 80)
+        };
+        [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 0.96]
+    };
+    let proj_dc = |dc: DriveCoord| -> Option<[f32; 2]> {
+        let wp = drive_coord_to_world(dc, live_terrain, 0.14);
+        screen_hud.project_world_unclipped(wp)
+    };
+    let push_badge = |verts: &mut Vec<FxVertex3D>,
+                      kind: Option<crate::sim::world::PlanningBadgeKind>,
+                      from: [f32; 2],
+                      to: [f32; 2],
+                      rgb: [f32; 4],
+                      interior: [f32; 4]| {
+        let Some(kind) = kind else { return };
+        let dx = to[0] - from[0];
+        let dy = to[1] - from[1];
+        if dx * dx + dy * dy < 37.0 * 37.0 {
+            return;
+        }
+        let mx = ((from[0] + to[0]) * 0.5).round();
+        let my = ((from[1] + to[1]) * 0.5).round();
+        let outer = if interior[0] > 0.5 { [1.0, 1.0, 1.0, 0.96] } else { [0.02, 0.02, 0.02, 0.96] };
+        screen_hud.rect(verts, mx - 10.0, my - 10.0, mx + 11.0, my + 11.0, 0.195, outer);
+        screen_hud.rect(verts, mx - 9.0, my - 9.0, mx + 10.0, my + 10.0, 0.190, rgb);
+        screen_hud.rect(verts, mx - 8.0, my - 8.0, mx + 9.0, my + 9.0, 0.185, interior);
+        let label = match kind {
+            crate::sim::world::PlanningBadgeKind::AreaGuard => "G",
+            crate::sim::world::PlanningBadgeKind::AttackMove => "A",
+        };
+        let fg = if interior[0] > 0.5 {
+            [0.05, 0.05, 0.05, 1.0]
+        } else {
+            [1.0, 1.0, 1.0, 1.0]
+        };
+        push_ndc_text(
+            verts,
+            screen_hud.viewport_rect,
+            label,
+            mx,
+            my,
+            2.0,
+            0.182,
+            0.178,
+            [0.0, 0.0, 0.0, 0.35],
+            fg,
+        );
+    };
+
+    // 1. Ferry pick-up / drop circles & waypoint paths
+    for ring in crate::app::input::ferry::marks(state) {
+        let col = if ring.refused {
+            [1.0, 0.25, 0.20, 0.92]
+        } else if ring.drop {
+            [1.0, 0.90, 0.15, 0.92]
+        } else {
+            [0.25, 0.60, 1.0, 0.92]
+        };
+        let pts: Vec<Option<[f32; 2]>> = ring.points.iter().map(|&c| proj_dc(c)).collect();
+        for i in 0..pts.len() {
+            if let (Some(a), Some(b)) = (pts[i], pts[(i + 1) % pts.len()]) {
+                screen_hud.line_px(hud_solid_verts, a, b, 1.0, 0.215, col);
+            }
+        }
+    }
+    let ferry_paths = crate::app::input::ferry::waypoint_paths(state);
+    if !ferry_paths.is_empty()
+        && let Some(viewer) = sim.session().current_house()
+    {
+        let cells = crate::app::match_runtime::sim_tick::tactical_cells(sim);
+        let white = [1.0, 1.0, 1.0, 0.95];
+        for path in &ferry_paths {
+            let pts: Vec<Option<[f32; 2]>> = path
+                .cells
+                .iter()
+                .map(|&(rx, ry)| {
+                    let level = cells
+                        .and_then(|c| c.cell_level(rx, ry))
+                        .unwrap_or(0);
+                    let z = i32::from(level) * GROUND_LEVEL_HEIGHT_LEPTONS;
+                    proj_dc(DriveCoord::cell(rx, ry, z))
+                })
+                .collect();
+            let col = house_line_rgba(viewer, path.pending);
+            for pair in pts.windows(2) {
+                if let (Some(a), Some(b)) = (pair[0], pair[1]) {
+                    screen_hud.line_px(hud_solid_verts, a, b, 2.0, 0.212, white);
+                    screen_hud.dashed_line_px(hud_solid_verts, a, b, 1.0, 6.0, 4.0, phase_px, 0.205, col);
+                }
+            }
+            for (idx, pt) in pts.iter().enumerate() {
+                if let Some(p) = *pt {
+                    let (ow, iw) = if idx == 0 { (6.0, 4.0) } else { (8.0, 6.0) };
+                    screen_hud.outline_px(hud_solid_verts, p[0], p[1], ow, 1.0, 0.208, white);
+                    screen_hud.rect(
+                        hud_solid_verts,
+                        p[0] - iw * 0.5,
+                        p[1] - iw * 0.5,
+                        p[0] + iw * 0.5,
+                        p[1] + iw * 0.5,
+                        0.202,
+                        col,
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Z-Key Waypoint Planning Mode (`frame.scene.planning`)
+    if !state.match_state.input.planning.active() {
+        return;
+    }
+    let Some(viewer) = sim.session().current_house() else {
+        return;
+    };
+    let Some(graph) = frame
+        .scene
+        .planning
+        .as_ref()
+        .filter(|g| g.viewer == viewer)
+        .map(|g| &g.graph)
+    else {
+        return;
+    };
+    let find_node = |id: Option<u64>| id.and_then(|id| graph.nodes.iter().find(|n| n.id == id));
+    let hovered = find_node(crate::app::input::planning_mode::hover_node(state));
+    let highlighted = find_node(state.match_state.input.planning.highlighted_node());
+    let highlighted_members: std::collections::HashSet<_> = highlighted
+        .into_iter()
+        .flat_map(|n| n.members.iter().copied())
+        .collect();
+    let badge_white = |actor_id: u64| {
+        if highlighted.is_some() {
+            highlighted_members.contains(&actor_id)
+        } else {
+            frame
+                .object(actor_id)
+                .is_some_and(|a| a.selection.is_selected())
+        }
+    };
+    let outer_col = |white: bool| -> [f32; 4] {
+        if white { [1.0, 1.0, 1.0, 0.96] } else { [0.02, 0.02, 0.02, 0.96] }
+    };
+
+    // Pass A: solid outer strokes & marker outlines
+    for node in &graph.nodes {
+        let outer = outer_col(node.members.first().is_some_and(|&id| badge_white(id)));
+        for line in node.incoming.iter().chain(node.loop_segment.iter()) {
+            if let (Some(a), Some(b)) = (proj_dc(line.source), proj_dc(line.target)) {
+                screen_hud.line_px(hud_solid_verts, a, b, 2.0, 0.214, outer);
+            }
+        }
+        if let Some(p) = proj_dc(node.coord) {
+            screen_hud.outline_px(hud_solid_verts, p[0], p[1], 8.0, 1.0, 0.210, outer);
+        }
+    }
+    for actor in &graph.actors {
+        let outer = outer_col(badge_white(actor.actor_id));
+        if let Some(coord) = actor.marker_only {
+            if let Some(p) = proj_dc(coord) {
+                screen_hud.outline_px(hud_solid_verts, p[0], p[1], 6.0, 1.0, 0.210, outer);
+            }
+            continue;
+        }
+        for (line_opt, hw) in [
+            (actor.current_leg.as_ref(), 1.5_f32),
+            (actor.mega_leg.as_ref(), 1.5_f32),
+            (
+                actor.connection.as_ref(),
+                if actor.current_leg.is_some() { 1.5 } else { 2.0 },
+            ),
+        ] {
+            if let Some(line) = line_opt
+                && let (Some(a), Some(b)) = (proj_dc(line.source), proj_dc(line.target))
+            {
+                screen_hud.outline_px(hud_solid_verts, a[0], a[1], 6.0, 1.0, 0.210, outer);
+                screen_hud.line_px(hud_solid_verts, a, b, hw, 0.214, outer);
+                screen_hud.outline_px(hud_solid_verts, b[0], b[1], 6.0, 1.0, 0.210, outer);
+            }
+        }
+    }
+
+    // Pass B: animated dashed inner strokes, badges & filled markers
+    for node in &graph.nodes {
+        let interior = outer_col(node.members.first().is_some_and(|&id| badge_white(id)));
+        for line in node.incoming.iter().chain(node.loop_segment.iter()) {
+            if let (Some(a), Some(b)) = (proj_dc(line.source), proj_dc(line.target)) {
+                let rgb = house_line_rgba(line.owner, line.bright);
+                screen_hud.dashed_line_px(hud_solid_verts, a, b, 1.0, 6.0, 4.0, phase_px, 0.204, rgb);
+                push_badge(hud_solid_verts, node.badge, a, b, rgb, interior);
+            }
+        }
+        if let Some(p) = proj_dc(node.coord) {
+            let mcol = house_line_rgba(node.marker_owner, node.marker_bright);
+            screen_hud.rect(hud_solid_verts, p[0] - 3.0, p[1] - 3.0, p[0] + 3.0, p[1] + 3.0, 0.200, mcol);
+        }
+    }
+    for actor in &graph.actors {
+        let interior = outer_col(badge_white(actor.actor_id));
+        if let Some(coord) = actor.marker_only {
+            if let Some(p) = proj_dc(coord) {
+                let mcol = house_line_rgba(actor.owner, false);
+                screen_hud.rect(hud_solid_verts, p[0] - 2.0, p[1] - 2.0, p[0] + 2.0, p[1] + 2.0, 0.200, mcol);
+            }
+            continue;
+        }
+        for (line_opt, badge, hw) in [
+            (actor.current_leg.as_ref(), actor.current_badge, 0.8_f32),
+            (actor.mega_leg.as_ref(), actor.mega_badge, 0.8_f32),
+            (
+                actor.connection.as_ref(),
+                actor.badge,
+                if actor.current_leg.is_some() { 0.8 } else { 1.0 },
+            ),
+        ] {
+            if let Some(line) = line_opt
+                && let (Some(a), Some(b)) = (proj_dc(line.source), proj_dc(line.target))
+            {
+                let rgb = house_line_rgba(line.owner, line.bright);
+                screen_hud.rect(hud_solid_verts, a[0] - 2.0, a[1] - 2.0, a[0] + 2.0, a[1] + 2.0, 0.200, rgb);
+                screen_hud.dashed_line_px(hud_solid_verts, a, b, hw, 6.0, 4.0, phase_px, 0.204, rgb);
+                push_badge(hud_solid_verts, badge, a, b, rgb, interior);
+                screen_hud.rect(hud_solid_verts, b[0] - 2.0, b[1] - 2.0, b[0] + 2.0, b[1] + 2.0, 0.200, rgb);
+            }
+        }
+    }
+
+    // Pass C: Hover (16x16) & Highlighted (24x24) triple white outlines
+    for (node_opt, size) in [(hovered, 16.0_f32), (highlighted, 24.0_f32)] {
+        if let Some(n) = node_opt
+            && let Some(p) = proj_dc(n.coord)
+        {
+            screen_hud.outline_px(hud_solid_verts, p[0], p[1], size, 3.0, 0.172, [1.0, 1.0, 1.0, 0.96]);
+        }
+    }
 }
 
 fn drive_coord_to_world(

@@ -944,6 +944,10 @@ pub(crate) fn apply_map_load_result(state: &mut AppState, result: init::MapLoadR
             state.match_state.scenario_elapsed_clock.start(now_ms);
             // Main_Game 0x0048CE7E: State_Machine's admission latch.
             state.match_state.match_presentation.modal_latch = true;
+            // Warm the 3D scene BEFORE switching out of `GameScreen::Loading`
+            // so the player keeps seeing the loading screen instead of a black frame.
+            crate::app::input::control_modes::apply_campaign_default_mode(state);
+            crate::app::presentation::render::prewarm_3d_scene_for_match(state);
             state.frontend.screen = GameScreen::InGame;
             // The skirmish shell's chrome atlas draws nothing in a match until
             // the in-game menu or a network dialog opens: the menu's opening
@@ -969,8 +973,6 @@ pub(crate) fn apply_map_load_result(state: &mut AppState, result: init::MapLoadR
                     .multiplayer_shell_runtime
                     .mark_gameplay_scenario_return_pending();
             }
-            crate::app::input::control_modes::apply_campaign_default_mode(state);
-            crate::app::presentation::render::prewarm_3d_scene_for_match(state);
             if crate::app::lan_service::is_mid_join(state) {
                 state.match_state.mid_join_sync_curtain_started =
                     Some(crate::util::time::Instant::now());

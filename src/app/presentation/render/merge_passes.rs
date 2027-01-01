@@ -46,6 +46,151 @@ enum StageItem<'a> {
     Status(usize),
 }
 
+/// Fast single-pass draw for the tiny corner FPS 2D PiP radar.
+/// Renders all ordinary unit, building, infantry, tree, and status runs into
+/// the caller's already-open scissored `RenderPass`, eliminating the 30–81
+/// separate packed/edit render passes previously triggered by off-PiP effects
+/// in the unbounded 3D object plan.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_pip_object_runs<'pass>(
+    pass: &mut wgpu::RenderPass<'pass>,
+    runs: &[ObjectDrawRun],
+    batch: &'pass BatchRenderer,
+    buffer: Option<(&'pass wgpu::Buffer, u32)>,
+    ground: &'pass ObjectLayerPass,
+    overlay_atlas: Option<&'pass OverlayAtlas>,
+    unit_atlas: Option<&'pass UnitAtlas>,
+    pose_cache: Option<&'pass VxlPoseFrameCache>,
+    sprite_atlas: Option<&'pass SpriteAtlas>,
+    palette_set: Option<&'pass PaletteSet>,
+    zshape: &'pass wgpu::BindGroup,
+    extras: Option<(
+        &'pass crate::render::selection_overlay::SelectionOverlay,
+        &'pass wgpu::Buffer,
+        Option<&'pass crate::render::batch::BatchTexture>,
+    )>,
+) {
+    for run in runs {
+        match run.target {
+            ObjectTexture::SurfaceLines(_) | ObjectTexture::CombatLight(_) => {}
+            ObjectTexture::Status(index) => {
+                if let Some((overlay, extras_buffer, font)) = extras {
+                    super::object_extras::draw_status_run(
+                        pass,
+                        batch,
+                        overlay,
+                        extras_buffer,
+                        font,
+                        &ground.extras_instances,
+                        &ground.extras_runs[index],
+                        1,
+                    );
+                }
+            }
+            ObjectTexture::TerrainShp(_) => {
+                if let (Some((buf, _)), Some(overlay)) = (buffer, overlay_atlas) {
+                    match run.render_z {
+                        RenderZPolicy::None => batch.draw_passthrough_range(
+                            pass,
+                            &overlay.texture,
+                            buf,
+                            run.start,
+                            run.count,
+                        ),
+                        RenderZPolicy::ReadOnly => batch.draw_zsprite_range(
+                            pass,
+                            &overlay.texture,
+                            zshape,
+                            buf,
+                            run.start,
+                            run.count,
+                            false,
+                        ),
+                        RenderZPolicy::ReadWrite | RenderZPolicy::AlphaReadWrite => batch
+                            .draw_zsprite_range(
+                                pass,
+                                &overlay.texture,
+                                zshape,
+                                buf,
+                                run.start,
+                                run.count,
+                                true,
+                            ),
+                    }
+                }
+            }
+            ObjectTexture::UnitAtlasPage(page) => {
+                if let (Some((buf, _)), Some(palette), Some(texture)) = (
+                    buffer,
+                    palette_set,
+                    unit_atlas.and_then(|atlas| atlas.page_texture(page)),
+                ) {
+                    batch.draw_voxel_sprites_range(
+                        pass,
+                        texture,
+                        &palette.bind_group,
+                        buf,
+                        run.start,
+                        run.count,
+                        run.render_z,
+                    );
+                }
+            }
+            ObjectTexture::UnitPosePage(page) => {
+                if let (Some((buf, _)), Some(texture), Some(palette)) = (
+                    buffer,
+                    pose_cache.and_then(|cache| cache.page_texture(page)),
+                    palette_set,
+                ) {
+                    batch.draw_voxel_sprites_range(
+                        pass,
+                        texture,
+                        &palette.bind_group,
+                        buf,
+                        run.start,
+                        run.count,
+                        run.render_z,
+                    );
+                }
+            }
+            ObjectTexture::ShpPage(page) | ObjectTexture::SpriteAtlasEdit(page, _) => {
+                if let (Some((buf, _)), Some(texture)) =
+                    (buffer, sprite_atlas.and_then(|atlas| atlas.page(page)))
+                {
+                    match run.render_z {
+                        RenderZPolicy::None => batch.draw_passthrough_range(
+                            pass,
+                            &texture.texture,
+                            buf,
+                            run.start,
+                            run.count,
+                        ),
+                        RenderZPolicy::ReadOnly => batch.draw_zsprite_range(
+                            pass,
+                            &texture.texture,
+                            zshape,
+                            buf,
+                            run.start,
+                            run.count,
+                            false,
+                        ),
+                        RenderZPolicy::ReadWrite | RenderZPolicy::AlphaReadWrite => batch
+                            .draw_zsprite_range(
+                                pass,
+                                &texture.texture,
+                                zshape,
+                                buf,
+                                run.start,
+                                run.count,
+                                true,
+                            ),
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Dispatch the already-lowered native Display sequence without re-sorting it.
 ///
 /// Every run is a contiguous slice of one flat instance buffer. Texture page,

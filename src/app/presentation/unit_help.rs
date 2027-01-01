@@ -111,7 +111,10 @@ fn abilities(
             ("F", "接乘员，车载武器随乘员变化"),
             ("G / R", "卸客，恢复空车武器"),
         ],
-        "BFRT" => &[("F", "装载步兵，乘员从射击孔开火"), ("G / R", "整车卸客")],
+        "BFRT" if transport => &[
+            ("F", "装载地图允许的友方单位，乘员从射击孔开火"),
+            ("G / R", "整车卸客"),
+        ],
         "SHAD" | "HIND" => &[
             ("F", "先落地，再对准附近乘客装载"),
             ("F", "载人后对空地起飞"),
@@ -160,55 +163,112 @@ fn abilities(
     }
 }
 
+enum ManualItem {
+    Section(&'static str),
+    Key(&'static str, &'static str),
+}
+
+const GLOBAL_MANUAL_ITEMS: &[ManualItem] = &[
+    ManualItem::Section("视角与画面切换"),
+    ManualItem::Key("F3", "切换 2D 战术地图 / 3D 立体战场"),
+    ManualItem::Key("F4", "3D 透视 / 等距切换（直控时切第一 / 第三人称）"),
+    ManualItem::Key("F5", "切换 3D 渲染风格（Shift+F5 快速轮换光影包）"),
+    ManualItem::Key("~", "3D 锁定 / 解锁视角（锁定时左右键齐按拖转）"),
+    ManualItem::Key("右键拖动", "3D 旋转俯仰视角 · 滚轮缩放 · Home 重置视角"),
+    ManualItem::Key("WASD / Q E", "3D 自由平移 / 旋转镜头"),
+    ManualItem::Section("第一 / 第三人称直控"),
+    ManualItem::Key("V", "接管选中单位进入直控 / 脱离（未选单位进自由魂游）"),
+    ManualItem::Key("E / 中键", "瞄准切换附近友军单位（含武装防御建筑）"),
+    ManualItem::Key("~ / M", "解锁鼠标指针 / 开关左下雷达小窗"),
+    ManualItem::Key("空格 / C", "自由魂游与直升机垂直上升 / 下降"),
+    ManualItem::Key("?", "接管单位时按 ? 查看该单位专属按键"),
+    ManualItem::Section("显示开关与数值面板"),
+    ManualItem::Key("F6 / F7", "开关 3D 黑雾（单人/观战） / 开关 3D 伤害飘字"),
+    ManualItem::Key("F8", "打开 / 关闭 3D 光影与显示数值面板（Shift+F8 切包）"),
+    ManualItem::Key("F11", "联机局内切换指挥官 / 驾驶员角色"),
+];
+
+fn help_chrome_allowed(state: &AppState) -> bool {
+    !state.match_state.paused()
+        && !state.match_state.input.camera_3d.mc_shader_ui_open
+        && matches!(
+            state.match_state.match_presentation.in_game_menu,
+            crate::ui::pause_menu::InGameMenuState::Closed
+        )
+}
+
+fn help_viewport_native(state: &AppState) -> Option<[f32; 4]> {
+    let gpu = &state.renderer.gpu;
+    let (vx, vy, vw, vh) = crate::app::input::camera::tactical_viewport_px(state);
+    let raster = super::window_ui::dialog_raster(state).unwrap_or(TextRaster::NATIVE);
+    let [left, top] = raster.point([vx as f32, vy as f32]);
+    let w = (vw as f32 * raster.scale).min(gpu.config.width as f32 - left);
+    let h = (vh as f32 * raster.scale).min(gpu.config.height as f32 - top);
+    (w >= 180. && h >= 150.).then_some([left, top, w, h])
+}
+
+fn help_button_rect(state: &AppState) -> Option<[f32; 4]> {
+    if !help_chrome_allowed(state) {
+        return None;
+    }
+    let [left, top, w, h] = help_viewport_native(state)?;
+    let size = (h * 0.036).clamp(24., 34.).round();
+    let x = (left + w - size - 10.).round();
+    let y = (top + 10.).round();
+    Some([x, y, size, size])
+}
+
+fn cursor_native_px(state: &AppState) -> [f32; 2] {
+    let (cx, cy) = state.match_state.input.cursor_px();
+    let (cx, cy) = (cx as f32, cy as f32);
+    if let Some(raster) = super::window_ui::dialog_raster(state) {
+        raster.point([cx, cy])
+    } else {
+        let gpu = &state.renderer.gpu;
+        let rw = state.render_width().max(1) as f32;
+        let rh = state.render_height().max(1) as f32;
+        [
+            cx * (gpu.config.width as f32 / rw),
+            cy * (gpu.config.height as f32 / rh),
+        ]
+    }
+}
+
+pub(crate) fn handle_mouse(
+    state: &mut AppState,
+    button: winit::event::MouseButton,
+    pressed: bool,
+) -> bool {
+    if button != winit::event::MouseButton::Left {
+        return false;
+    }
+    let Some([bx, by, bw, bh]) = help_button_rect(state) else {
+        return false;
+    };
+    let [mx, my] = cursor_native_px(state);
+    let hit_btn = mx >= bx && mx <= bx + bw && my >= by && my <= by + bh;
+    if hit_btn {
+        if pressed {
+            state.match_state.input.camera_3d.unit_help_open =
+                !state.match_state.input.camera_3d.unit_help_open;
+            state.platform.window.request_redraw();
+        }
+        return true;
+    }
+    false
+}
+
 pub(crate) fn draw(
     state: &mut AppState,
     encoder: &mut wgpu::CommandEncoder,
     view: &wgpu::TextureView,
 ) {
-    let cam = &state.match_state.input.camera_3d;
-    if !cam.unit_help_open
-        || !cam.enabled
-        || !cam.fps_active
-        || state.match_state.paused()
-        || !matches!(
-            state.match_state.match_presentation.in_game_menu,
-            crate::ui::pause_menu::InGameMenuState::Closed
-        )
-    {
-        return;
-    }
-    let Some(id) = cam.fps_unit_id else {
+    let Some([bx, by, bw, bh]) = help_button_rect(state) else {
         return;
     };
-    let Some(rt) = state.match_state.sim_runtime.presentation() else {
+    let Some([left, top, w, h]) = help_viewport_native(state) else {
         return;
     };
-    let Some(actor) = state
-        .match_state
-        .sim_runtime
-        .frame()
-        .and_then(|f| f.object(id))
-    else {
-        return;
-    };
-    let kind = rt.simulation.interner().resolve(actor.type_ref());
-    let Some(obj) = rt.resources.rules.object(kind) else {
-        return;
-    };
-    let name = obj
-        .ui_name
-        .as_deref()
-        .map(|key| state.csf_label(key, kind))
-        .unwrap_or_else(|| kind.to_owned());
-    let code = kind.to_ascii_uppercase();
-    let rows = abilities(
-        &code,
-        cam.fps_embarked_kind,
-        cam.fps_unit_is_deployed,
-        cam.fps_unit_is_transport,
-        cam.fps_unit_manual_vtol_capable,
-        actor.fps_has_combat_weapon(),
-    );
     let Some(overlay) = state
         .match_state
         .match_presentation
@@ -217,31 +277,22 @@ pub(crate) fn draw(
     else {
         return;
     };
+    let cam = &state.match_state.input.camera_3d;
+    let is_open = cam.unit_help_open;
+    let is_actor_mode = cam.enabled && cam.fps_active && cam.fps_unit_id.is_some();
+    let [mx, my] = cursor_native_px(state);
+    let hovered = mx >= bx && mx <= bx + bw && my >= by && my <= by + bh;
+
     let gpu = &state.renderer.gpu;
-    let (vx, vy, vw, vh) = crate::app::input::camera::tactical_viewport_px(state);
-    let raster = super::window_ui::dialog_raster(state).unwrap_or(TextRaster::NATIVE);
-    let [left, top] = raster.point([vx as f32, vy as f32]);
-    let w = (vw as f32 * raster.scale).min(gpu.config.width as f32 - left);
-    let h = (vh as f32 * raster.scale).min(gpu.config.height as f32 - top);
-    if w < 180. || h < 150. {
-        return;
-    }
     let font = &state.renderer.bit_font;
     let previous = font.set_raster(TextRaster::NATIVE);
-    // Keep the teammate list at left and the aiming point clear.
-    let width = (w * 0.47).min(560.).floor();
-    let x = (left + w * 0.982 - width).round();
-    let y = (top + h * 0.105).round();
-    let line = (h * 0.038).clamp(22., 43.).round();
-    let height = line * (rows.len() as f32 + 2.5);
-    let unit = (line / 32.).max(0.75);
     let accent = [1.0, 0.57, 0.29];
     let plain = [0.93, 0.97, 1.0];
-    let pad = (12. * unit).round();
-    let hot = (64. * unit).round();
-    let mut shapes = Vec::with_capacity(7);
-    let mut letters = Vec::with_capacity(120);
-    let mut rect = |px: f32, py: f32, rw: f32, rh: f32, tint, alpha| {
+    let muted = [0.57, 0.80, 0.90];
+    let mut shapes = Vec::with_capacity(if is_open { 40 } else { 6 });
+    let mut letters = Vec::with_capacity(if is_open { 420 } else { 4 });
+
+    let mut rect = |px: f32, py: f32, rw: f32, rh: f32, tint: [f32; 3], alpha: f32| {
         shapes.push(SpriteInstance {
             position: [px.round(), py.round()],
             size: [rw.round(), rh.round()],
@@ -251,9 +302,38 @@ pub(crate) fn draw(
             ..Default::default()
         });
     };
-    let mut label = |s: &str, px: f32, mid: f32, max_w: f32, sz: f32, tint| {
-        let scale =
-            (line * sz / font.glyph_height().max(1.)).min(max_w / font.text_width(s).max(1) as f32);
+    // Always draw compact clickable `[ ? ]` toggle pill at top-right of tactical viewport.
+    let btn_bg = if is_open {
+        [0.14, 0.24, 0.30]
+    } else if hovered {
+        [0.11, 0.19, 0.24]
+    } else {
+        [0.04, 0.08, 0.11]
+    };
+    let btn_edge = if is_open || hovered {
+        accent
+    } else {
+        [0.34, 0.49, 0.56]
+    };
+    rect(bx - 1., by - 1., bw + 2., bh + 2., btn_edge, 0.90);
+    rect(bx, by, bw, bh, btn_bg, 0.88);
+    let q_scale = (bh * 0.62 / font.glyph_height().max(1.))
+        .min((bw - 4.) / font.text_width("?").max(1) as f32);
+    let q_w = font.text_width("?") as f32 * q_scale;
+    let q_h = font.glyph_height() * q_scale;
+    letters.extend(font.build_text(
+        "?",
+        (bx + (bw - q_w) * 0.5).round(),
+        (by + (bh - q_h) * 0.5).round(),
+        q_scale,
+        0.,
+        if is_open || hovered { accent } else { plain },
+        [0., 0.],
+    ));
+
+    let mut label = |s: &str, px: f32, mid: f32, max_w: f32, line_h: f32, sz: f32, tint| {
+        let scale = (line_h * sz / font.glyph_height().max(1.))
+            .min(max_w.max(8.) / font.text_width(s).max(1) as f32);
         letters.extend(font.build_text(
             s,
             px.round(),
@@ -264,60 +344,183 @@ pub(crate) fn draw(
             [0., 0.],
         ));
     };
-    rect(x, y, width, height, [0.035, 0.075, 0.10], 0.94);
-    rect(x, y, width, 3., accent, 1.);
-    label(
-        &name,
-        x + pad,
-        y + 0.68 * line,
-        width - 2. * pad - hot,
-        0.66,
-        plain,
-    );
-    label(
-        "? 关闭",
-        x + width - hot,
-        y + 0.68 * line,
-        hot - pad,
-        0.53,
-        accent,
-    );
-    rect(
-        x + pad,
-        y + 1.2 * line,
-        width - 2. * pad,
-        1.,
-        [0.25, 0.36, 0.39],
-        1.,
-    );
-    for (i, (key, description)) in rows.iter().enumerate() {
-        let mid = y + (1.8 + i as f32) * line;
-        rect(
-            x + pad,
-            mid - line * 0.36,
-            hot - pad * 0.5,
-            line * 0.72,
-            [0.15, 0.22, 0.26],
-            1.,
-        );
-        label(key, x + 1.45 * pad, mid, hot - 1.4 * pad, 0.50, accent);
+
+    if is_open && is_actor_mode {
+        if let Some(id) = cam.fps_unit_id
+            && let Some(rt) = state.match_state.sim_runtime.presentation()
+            && let Some(actor) = state
+                .match_state
+                .sim_runtime
+                .frame()
+                .and_then(|f| f.object(id))
+            && let Some(obj) = rt
+                .resources
+                .rules
+                .object(rt.simulation.interner().resolve(actor.type_ref()))
+        {
+            let kind = rt.simulation.interner().resolve(actor.type_ref());
+            let name = obj
+                .ui_name
+                .as_deref()
+                .map(|key| state.csf_label(key, kind))
+                .unwrap_or_else(|| kind.to_owned());
+            let code = kind.to_ascii_uppercase();
+            let rows = abilities(
+                &code,
+                cam.fps_embarked_kind,
+                cam.fps_unit_is_deployed,
+                cam.fps_unit_is_transport,
+                cam.fps_unit_manual_vtol_capable,
+                actor.fps_has_combat_weapon(),
+            );
+            let width = (w * 0.47).min(560.).floor();
+            let x = (bx + bw - width).max(left + 8.).round();
+            let y = (by + bh + 6.).round();
+            let line = (h * 0.038).clamp(22., 40.).round();
+            let height = line * (rows.len() as f32 + 2.5);
+            let unit = (line / 32.).max(0.75);
+            let pad = (12. * unit).round();
+            let hot = (64. * unit).round();
+            rect(x, y, width, height, [0.035, 0.075, 0.10], 0.94);
+            rect(x, y, width, 3., accent, 1.);
+            label(
+                &name,
+                x + pad,
+                y + 0.68 * line,
+                width - 2. * pad - hot,
+                line,
+                0.66,
+                plain,
+            );
+            label(
+                "? 关闭",
+                x + width - hot,
+                y + 0.68 * line,
+                hot - pad,
+                line,
+                0.53,
+                accent,
+            );
+            rect(
+                x + pad,
+                y + 1.2 * line,
+                width - 2. * pad,
+                1.,
+                [0.25, 0.36, 0.39],
+                1.,
+            );
+            for (i, (key, description)) in rows.iter().enumerate() {
+                let mid = y + (1.8 + i as f32) * line;
+                rect(
+                    x + pad,
+                    mid - line * 0.36,
+                    hot - pad * 0.5,
+                    line * 0.72,
+                    [0.15, 0.22, 0.26],
+                    1.,
+                );
+                label(key, x + 1.45 * pad, mid, hot - 1.4 * pad, line, 0.50, accent);
+                label(
+                    description,
+                    x + hot + 1.5 * pad,
+                    mid,
+                    width - hot - 2.5 * pad,
+                    line,
+                    0.53,
+                    plain,
+                );
+            }
+            label(
+                "V 接管 / 脱离     E 换人     F4 人称     ~ 锁视角",
+                x + pad,
+                y + height - line * 0.57,
+                width - 2. * pad,
+                line,
+                0.46,
+                muted,
+            );
+        }
+    } else if is_open {
+        // Non-unit / global mode: embedded RedShift-5D 3D & direct-control hotkey reference.
+        let width = (w * 0.56).clamp(360., 640.).min(w - 16.).floor();
+        let x = (bx + bw - width).max(left + 8.).round();
+        let y = (by + bh + 6.).round();
+        let max_panel_h = (top + h - y - 10.).max(180.);
+        let total_rows = GLOBAL_MANUAL_ITEMS.len() as f32 + 2.4;
+        let line = (max_panel_h / total_rows).clamp(18., 30.).floor();
+        let height = (line * total_rows).min(max_panel_h).round();
+        let unit = (line / 26.).max(0.72);
+        let pad = (12. * unit).round();
+        let key_col = (98. * unit).round();
+
+        rect(x - 1., y - 1., width + 2., height + 2., [0.22, 0.36, 0.42], 0.92);
+        rect(x, y, width, height, [0.032, 0.068, 0.095], 0.95);
+        rect(x, y, width, 3., accent, 1.);
         label(
-            description,
-            x + hot + 1.5 * pad,
-            mid,
-            width - hot - 2.5 * pad,
-            0.53,
+            "RedShift-5D 全局快捷键（3D / 直控 / 光影）",
+            x + pad,
+            y + 0.72 * line,
+            width - 2. * pad - 68. * unit,
+            line,
+            0.66,
             plain,
         );
+        label(
+            "? / Esc 关闭",
+            x + width - 78. * unit,
+            y + 0.72 * line,
+            72. * unit,
+            line,
+            0.48,
+            accent,
+        );
+        rect(
+            x + pad,
+            y + 1.28 * line,
+            width - 2. * pad,
+            1.,
+            [0.25, 0.38, 0.42],
+            1.,
+        );
+
+        for (i, item) in GLOBAL_MANUAL_ITEMS.iter().enumerate() {
+            let mid = y + (1.82 + i as f32) * line;
+            match item {
+                ManualItem::Section(title) => {
+                    rect(
+                        x + pad,
+                        mid - line * 0.36,
+                        width - 2. * pad,
+                        line * 0.74,
+                        [0.08, 0.16, 0.21],
+                        0.95,
+                    );
+                    label(title, x + pad + 6., mid, width - 2. * pad - 12., line, 0.56, muted);
+                }
+                ManualItem::Key(key, desc) => {
+                    rect(
+                        x + pad,
+                        mid - line * 0.34,
+                        key_col - pad * 0.4,
+                        line * 0.68,
+                        [0.14, 0.21, 0.26],
+                        1.,
+                    );
+                    label(key, x + pad + 6., mid, key_col - pad * 0.4 - 10., line, 0.50, accent);
+                    label(
+                        desc,
+                        x + pad + key_col + 6.,
+                        mid,
+                        width - 2. * pad - key_col - 10.,
+                        line,
+                        0.54,
+                        plain,
+                    );
+                }
+            }
+        }
     }
-    label(
-        "V 接管 / 脱离     E 换人     F5 人称     ~ 锁视角",
-        x + pad,
-        y + height - line * 0.57,
-        width - 2. * pad,
-        0.46,
-        [0.57, 0.8, 0.9],
-    );
+
     font.set_raster(previous);
     let pool = &mut state.renderer.instance_pool;
     pool.upload(gpu, "rs5d_unit_help_shapes", &shapes);

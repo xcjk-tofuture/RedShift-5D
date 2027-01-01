@@ -24,8 +24,28 @@ use crate::rules::ruleset::RuleSet;
 use crate::sim::world::LifecycleTestEvent;
 use crate::sim::world::{FrameEffects, Simulation};
 
+use std::cell::Cell;
 #[cfg(any(test, feature = "test-support"))]
 use std::cell::RefCell;
+
+/// Guard against runaway synchronous radio ping-pong loops causing
+/// `STATUS_STACK_OVERFLOW` (`0xc00000fd`). Legitimate RA2/YR radio chains
+/// (e.g. `CanDock -> MoveToCell -> Tether -> PrepareToDock -> DockNow -> Break`)
+/// stay well under 16 nested frames.
+const MAX_RADIO_DEPTH: u32 = 48;
+
+thread_local! {
+    static RADIO_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static RADIO_DEPTH_HITS: Cell<u64> = const { Cell::new(0) };
+}
+
+struct RadioDepthGuard;
+
+impl Drop for RadioDepthGuard {
+    fn drop(&mut self) {
+        RADIO_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
 
 /// Ordered radio boundaries exposed only to crate tests.
 #[cfg(any(test, feature = "test-support"))]
@@ -180,6 +200,23 @@ pub fn transmit(
     rules: &RuleSet,
     effects: &mut FrameEffects<'_>,
 ) -> RadioResponse {
+    let depth = RADIO_DEPTH.with(|d| d.get());
+    if depth >= MAX_RADIO_DEPTH {
+        let hits = RADIO_DEPTH_HITS.with(|h| {
+            let next = h.get().wrapping_add(1);
+            h.set(next);
+            next
+        });
+        if hits == 1 || hits % 256 == 0 {
+            log::warn!(
+                "radio::transmit recursion depth limit ({MAX_RADIO_DEPTH}) hit (count={hits}): sender={sender_sid} target={target_sid} msg={msg:?}"
+            );
+        }
+        return RadioResponse::None;
+    }
+    RADIO_DEPTH.with(|d| d.set(depth + 1));
+    let _depth_guard = RadioDepthGuard;
+
     #[cfg(any(test, feature = "test-support"))]
     let log_index = TRANSMIT_LOG.with(|log| {
         let mut log = log.borrow_mut();

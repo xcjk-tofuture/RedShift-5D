@@ -517,7 +517,28 @@ pub(crate) fn pump_saved_game_load(state: &mut AppState) -> Option<bool> {
             if state.match_state.live_network.is_some() {
                 return Err(super::PreparedLoadError::NetworkMatch);
             }
-            converted = Some(state.persistence.repository.migrate_for_load(path)?);
+            let migrated = if let Some(mut assets) = state.process_assets.lease_for_loading() {
+                let outcome = (|| {
+                    state
+                        .process_assets
+                        .initialize_sources_if_needed(&assets)
+                        .map_err(super::PreparedLoadError::Resources)?;
+                    let rules_owner = state
+                        .process_assets
+                        .native_rules()
+                        .ok_or(super::PreparedLoadError::MissingRules)?;
+                    state
+                        .persistence
+                        .repository
+                        .migrate_for_load_with_runtime(path, rules_owner, &mut assets)
+                        .map_err(super::PreparedLoadError::from)
+                })();
+                state.process_assets.return_from_loading(assets);
+                outcome?
+            } else {
+                state.persistence.repository.migrate_for_load(path)?
+            };
+            converted = Some(migrated);
         }
         restore_save_file(state, converted.as_deref().unwrap_or(path))
     })();

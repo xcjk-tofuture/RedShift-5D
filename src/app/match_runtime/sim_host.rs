@@ -66,6 +66,16 @@ pub(crate) enum SimWrite {
     Rules,
 }
 
+/// Local FPS steering/fire overrides latched on the main thread while a
+/// simulation tick is lent, applied automatically once the runtime returns so
+/// per-frame mouse look, WASD, and 3D entity bounds never force `reclaim(true)` stalls.
+#[derive(Default)]
+struct PendingFpsInputs {
+    direct_move: Option<Option<(f32, f32, u16)>>,
+    firing_held: Option<bool>,
+    entity_local_bounds: std::collections::HashMap<u64, ([f32; 3], [f32; 3])>,
+}
+
 /// The installed simulation, if any, and the state a tick needs beyond it.
 #[derive(Default)]
 pub(crate) struct SimHost {
@@ -73,6 +83,8 @@ pub(crate) struct SimHost {
     runtime: Option<SimRuntime>,
     /// Whether the runtime is on the simulation thread.
     lent: bool,
+    /// Deferred local FPS input overrides waiting for a lent runtime to return.
+    pending_fps_inputs: PendingFpsInputs,
     /// The last job's result, once the runtime is back.
     job_result: Option<SimJobResult>,
     /// Jobs lent, and those a write took back before
@@ -293,6 +305,7 @@ impl SimHost {
         };
         let waited = wait_started.elapsed();
         self.runtime = Some(runtime);
+        self.flush_pending_fps_inputs();
         // The tick moved the world past the frame it found, which has done
         // its work: reads see the live world again.
         let drop_started = Instant::now();
@@ -374,6 +387,76 @@ impl SimHost {
         self.runtime
             .as_mut()
             .map(SimRuntime::take_radar_terrain_dirty)
+    }
+
+    /// Apply any local FPS input overrides latched while a tick was lent.
+    fn flush_pending_fps_inputs(&mut self) {
+        let Some(runtime) = self.runtime.as_mut() else {
+            return;
+        };
+        if let Some(mv) = self.pending_fps_inputs.direct_move.take() {
+            runtime.simulation.set_fps_direct_move(mv);
+        }
+        if let Some(held) = self.pending_fps_inputs.firing_held.take() {
+            runtime.simulation.set_fps_firing_held(held);
+        }
+        if !self.pending_fps_inputs.entity_local_bounds.is_empty() {
+            let updates: Vec<(u64, [f32; 3], [f32; 3])> = self
+                .pending_fps_inputs
+                .entity_local_bounds
+                .drain()
+                .map(|(eid, (bmin, bmax))| (eid, bmin, bmax))
+                .collect();
+            runtime.simulation.update_fps_entity_local_bounds(&updates);
+        }
+    }
+
+    /// Update local FPS entity hitbox bounds without stalling a lent simulation
+    /// tick or invalidating the current presentation frame.
+    pub(crate) fn update_fps_entity_local_bounds_deferred(
+        &mut self,
+        updates: &[(u64, [f32; 3], [f32; 3])],
+    ) {
+        if updates.is_empty() {
+            return;
+        }
+        if self.lent {
+            for &(eid, bmin, bmax) in updates {
+                self.pending_fps_inputs
+                    .entity_local_bounds
+                    .insert(eid, (bmin, bmax));
+            }
+            return;
+        }
+        if let Some(runtime) = self.runtime.as_mut() {
+            runtime.simulation.update_fps_entity_local_bounds(updates);
+        }
+    }
+
+    /// Update local FPS steering/aim velocity without stalling a lent
+    /// simulation tick or dropping the current presentation frame.
+    pub(crate) fn set_fps_direct_move_deferred(&mut self, mv: Option<(f32, f32, u16)>) {
+        if self.lent {
+            self.pending_fps_inputs.direct_move = Some(mv);
+            return;
+        }
+        self.pending_fps_inputs.direct_move = None;
+        if let Some(runtime) = self.runtime.as_mut() {
+            runtime.simulation.set_fps_direct_move(mv);
+        }
+    }
+
+    /// Update local FPS fire-button hold state without stalling a lent
+    /// simulation tick or dropping the current presentation frame.
+    pub(crate) fn set_fps_firing_held_deferred(&mut self, held: bool) {
+        if self.lent {
+            self.pending_fps_inputs.firing_held = Some(held);
+            return;
+        }
+        self.pending_fps_inputs.firing_held = None;
+        if let Some(runtime) = self.runtime.as_mut() {
+            runtime.simulation.set_fps_firing_held(held);
+        }
     }
 
     /// Mutable access to the installed runtime for one write route; a lent
@@ -528,6 +611,7 @@ impl SimHost {
         self.report_early_returns();
         self.job_result = None;
         self.lend_cost = None;
+        self.pending_fps_inputs = PendingFpsInputs::default();
         self.runtime = runtime;
         self.forget_frame();
         self.sidebar_types = SidebarTypes::default();
@@ -549,6 +633,7 @@ impl SimHost {
         self.report_early_returns();
         self.job_result = None;
         self.lend_cost = None;
+        self.pending_fps_inputs = PendingFpsInputs::default();
         self.forget_frame();
         self.sidebar_types = SidebarTypes::default();
         self.spare = None;
@@ -1017,6 +1102,32 @@ mod tests {
         assert!(host.pass_may_run(false));
         assert!(host.take_job_result().is_some());
         assert_eq!((host.lent_jobs, host.early_returns), (1, 0));
+    }
+
+    #[test]
+    fn deferred_fps_inputs_never_reclaim_early_and_flush_when_tick_returns() {
+        let mut host = SimHost::default();
+        host.install(Some(SimRuntime::from_simulation(Simulation::new())));
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        assert!(host.lend(Box::new(move |_| {
+            wait.recv().unwrap();
+            Box::new(())
+        })));
+        // Mouse look & fire hold while the simulation tick is running must not
+        // block or force an early reclaim.
+        host.set_fps_direct_move_deferred(Some((1.0, -0.5, 4096)));
+        host.set_fps_firing_held_deferred(true);
+        host.update_fps_entity_local_bounds_deferred(&[(42, [-1.0, 0.0, -1.0], [1.0, 2.0, 1.0])]);
+        assert!(host.is_lent());
+        assert_eq!((host.lent_jobs, host.early_returns), (1, 0));
+
+        go.send(()).unwrap();
+        assert!(host.take_job_result().is_some());
+        assert_eq!((host.lent_jobs, host.early_returns), (1, 0));
+        // Pending FPS overrides were flushed on return.
+        assert!(host.pending_fps_inputs.direct_move.is_none());
+        assert!(host.pending_fps_inputs.firing_held.is_none());
+        assert!(host.pending_fps_inputs.entity_local_bounds.is_empty());
     }
 
     #[test]

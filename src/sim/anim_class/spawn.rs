@@ -33,6 +33,19 @@ impl Simulation {
         self.substrate.anims.iter()
     }
 
+    /// All live animations for presentation, including picture-only local /
+    /// presentation anims (e.g. `NUKEANIM`, `TWLT*`, `EXPL*`, `PIFF*`,
+    /// `H2O_EXP*`) that `spawn_combat_explosion_anim_with_z_adjust(..., false)`
+    /// stores in `self.substrate.anims.local`.
+    pub fn all_anims(&self) -> impl Iterator<Item = (&AnimId, &AnimObject)> {
+        self.substrate.anims.iter().chain(
+            self.substrate
+                .anims
+                .local_iter()
+                .filter(|(id, _)| !self.substrate.anims.local_delete_queued(**id)),
+        )
+    }
+
     /// An anim's stage (`AnimClass+0xAC`) and its image's frame count (the
     /// type's GetImage, vt+0x9C, SHP header `+0x6`; 0 for an image that never
     /// bound), or `None` once the anim has left the store. The superweapons

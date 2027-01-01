@@ -16,6 +16,8 @@ use crate::render::unit_atlas::UnitAtlas;
 use crate::render::vxl_normals;
 use crate::render::vxl_raster;
 use glam::{Mat4, Vec3, Vec4};
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use rayon::prelude::*;
 use std::collections::{HashMap, HashSet, VecDeque};
 use wgpu::util::DeviceExt;
 
@@ -182,7 +184,7 @@ impl Camera3DUniform {
             crate::render::mc_shaderpack::McQualityProfile::High => 3,
             crate::render::mc_shaderpack::McQualityProfile::Ultra => 4,
         };
-        let packed_flags = tex_flags | (q_bits << 4);
+        let packed_flags = tex_flags | (q_bits << 4) | (u32::from(pack.classic_water) << 16);
         self.mc_pack_ambient = [
             pack.ambient_day_rgb[0],
             pack.ambient_day_rgb[1],
@@ -226,6 +228,7 @@ pub struct MeshVertex {
     pub pos: [f32; 3],
     pub normal: [f32; 3],
     pub uv: [f32; 2],
+    pub color: [f32; 4],
 }
 
 #[repr(C)]
@@ -292,14 +295,15 @@ struct GpuVoxelMesh {
 
 // Overview frames include the prewarmed roster. Keep full-resolution meshes
 // on their own budget so the roster cannot evict close-ups on every frame.
-const MAX_INFANTRY_POSE_VRAM_BYTES: usize = 96 * 1024 * 1024;
-const MAX_CLOSE_POSE_BYTES: usize = 48 * 1024 * 1024;
+const MAX_INFANTRY_POSE_VRAM_BYTES: usize = 144 * 1024 * 1024;
+const MAX_CLOSE_POSE_BYTES: usize = 64 * 1024 * 1024;
 const POSE_REUSE_FRAMES: u64 = 180;
 
 /// Adaptive GPU VRAM budget tier selected from the active graphics adapter so
 /// 2GB (e.g. GTX 950/1050/integrated) and 4GB (e.g. RTX 3050 Laptop @ 1600p)
 /// GPUs never hit `wgpu error: Out of Memory` on heavy urban campaigns or when
-/// switching shaderpacks, while 6GB+ GPUs keep full high/ultra fidelity.
+/// switching shaderpacks, while 8GB+ GPUs keep all infantry poses resident
+/// without LRU eviction / disk reload hitches in 8-AI battles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct VramBudget {
     tier_name: &'static str,
@@ -346,6 +350,17 @@ impl VramBudget {
         max_shadow_res: 4096,
     };
 
+    const HIGH: Self = Self {
+        tier_name: "High (8GB+)",
+        pose_vram_limit: 256 * 1024 * 1024,
+        close_pose_limit: 128 * 1024 * 1024,
+        static_vxl_budget: 1536 * 1024 * 1024,
+        static_vxl_max_dim: 112,
+        static_vxl_voxel_thresh: 100_000,
+        allow_static_lod1: true,
+        max_shadow_res: 4096,
+    };
+
     fn for_adapter_name(name: &str) -> Self {
         let lower = name.to_ascii_lowercase();
         let is_ultra_low = [
@@ -371,6 +386,22 @@ impl VramBudget {
         .any(|pat| lower.contains(pat));
         if is_low {
             return Self::LOW;
+        }
+        let is_high = [
+            "rtx 2070", "rtx 2080", "rtx 3060", "rtx 3070", "rtx 3080", "rtx 3090",
+            "rtx 4060", "rtx 4070", "rtx 4080", "rtx 4090",
+            "rtx 5060", "rtx 5070", "rtx 5080", "rtx 5090",
+            "rtx a4", "rtx a5", "rtx a6", "rtx 4000", "rtx 5000", "rtx 6000",
+            "quadro rtx", "titan",
+            "rx 6600", "rx 6700", "rx 6800", "rx 6900",
+            "rx 7600", "rx 7700", "rx 7800", "rx 7900",
+            "rx 9060", "rx 9070", "radeon vii",
+            "arc a7", "arc b5",
+        ]
+        .iter()
+        .any(|pat| lower.contains(pat));
+        if is_high {
+            return Self::HIGH;
         }
         Self::STANDARD
     }
@@ -426,6 +457,218 @@ impl ClosePoseWorker {
                 }
             }).ok()?;
             Some(Self { requests, ready, pending: None })
+        }
+    }
+}
+
+struct PreparedOverviewPose {
+    data: CustomVxlData,
+    pose: BakedPose,
+    meshes: Vec<Option<PreparedVoxelMesh>>,
+}
+
+struct PreparedStaticLimb {
+    mesh: PreparedVoxelMesh,
+    cover: Option<crate::sim::world::CoverGrid>,
+    tree_mid: Option<(Vec<VoxelVertex>, Vec<u32>)>,
+    tree_far: Option<(Vec<VoxelVertex>, Vec<u32>)>,
+}
+
+struct PreparedStaticVxl {
+    data: CustomVxlData,
+    limbs: Vec<Option<PreparedStaticLimb>>,
+}
+
+enum OverviewWorkerReq {
+    Pose(String),
+    StaticVxl(String),
+}
+
+enum OverviewWorkerResult {
+    Pose(String, Option<PreparedOverviewPose>),
+    StaticVxl(String, Option<PreparedStaticVxl>),
+}
+
+struct OverviewPoseWorker {
+    requests: std::sync::mpsc::SyncSender<OverviewWorkerReq>,
+    ready: std::sync::mpsc::Receiver<OverviewWorkerResult>,
+    in_flight: std::collections::HashSet<String>,
+}
+
+impl OverviewPoseWorker {
+    fn start(root: Option<std::path::PathBuf>, budget: VramBudget) -> Option<Self> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (root, budget);
+            None
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (requests, jobs) = std::sync::mpsc::sync_channel::<OverviewWorkerReq>(128);
+            let (results, ready) = std::sync::mpsc::sync_channel(128);
+            std::thread::Builder::new()
+                .name("infantry-overview-poses".into())
+                .spawn(move || {
+                    for req in jobs {
+                        let out = match req {
+                            OverviewWorkerReq::Pose(key) => {
+                                let prepared = load_custom_vxl_from_disk(root.as_deref(), &key)
+                                    .map(|(mut vxl, hva, palette)| {
+                                        let mut infos = Vec::with_capacity(vxl.limbs.len());
+                                        let mut max_z_vxl = 16.0_f32;
+                                        let mut has_native_remap = false;
+                                        let mut pose = BakedPose {
+                                            palette: palette.map(Box::new),
+                                            ..Default::default()
+                                        };
+                                        let mut meshes = Vec::with_capacity(vxl.limbs.len());
+                                        let limit = Some(overview_pose_limit(&key));
+                                        for limb in &mut vxl.limbs {
+                                            animal_remap(&key, limb);
+                                            if !has_native_remap
+                                                && limb
+                                                    .voxels
+                                                    .iter()
+                                                    .any(|v| (16..32).contains(&v.color_index))
+                                            {
+                                                has_native_remap = true;
+                                            }
+                                            let mut mesh =
+                                                prepare_voxel_limb_mesh(limb, limit, false);
+                                            pose.limbs
+                                                .push(mesh.as_mut().and_then(|m| m.baked.take()));
+                                            meshes.push(
+                                                mesh.map(|m| {
+                                                    m.with_palette(pose.palette.as_deref())
+                                                }),
+                                            );
+                                            let base_z =
+                                                limb.bounds[5] + limb.transform[11] * limb.scale;
+                                            max_z_vxl = max_z_vxl.max(base_z);
+                                            infos.push(CustomLimbInfo {
+                                                bounds: limb.bounds,
+                                                scale: limb.scale,
+                                                transform: limb.transform,
+                                            });
+                                        }
+                                        PreparedOverviewPose {
+                                            data: CustomVxlData {
+                                                limbs: infos,
+                                                hva,
+                                                max_height_world: (max_z_vxl * VXL_TO_WORLD_SCALE)
+                                                    .max(0.5),
+                                                has_native_remap,
+                                            },
+                                            pose,
+                                            meshes,
+                                        }
+                                    });
+                                OverviewWorkerResult::Pose(key, prepared)
+                            }
+                            OverviewWorkerReq::StaticVxl(key) => {
+                                let tree = is_tree_mesh(&key);
+                                let prepared = load_custom_vxl_from_disk(root.as_deref(), &key)
+                                    .map(|(mut vxl, hva, _palette)| {
+                                        // Leave replacement models with their own skeleton/animation intact.
+                                        if key == "DRON"
+                                            && vxl.limbs.len() == 1
+                                            && hva.as_ref().is_none_or(|h| h.frame_count == 1)
+                                            && let Some(parts) = drone_limbs(&vxl.limbs[0])
+                                        {
+                                            vxl.limbs = parts;
+                                            vxl.limb_count = vxl.limbs.len() as u32;
+                                        }
+                                        let mut infos = Vec::with_capacity(vxl.limbs.len());
+                                        let mut max_z_vxl = 16.0_f32;
+                                        let mut has_native_remap = false;
+                                        let mut limbs = Vec::with_capacity(vxl.limbs.len());
+                                        for limb in &mut vxl.limbs {
+                                            animal_remap(&key, limb);
+                                            if !has_native_remap
+                                                && limb
+                                                    .voxels
+                                                    .iter()
+                                                    .any(|v| (16..32).contains(&v.color_index))
+                                            {
+                                                has_native_remap = true;
+                                            }
+                                            let max_raw = usize::from(limb.size_x)
+                                                .max(usize::from(limb.size_y))
+                                                .max(usize::from(limb.size_z));
+                                            let oversize = max_raw > budget.static_vxl_max_dim
+                                                || limb.voxels.len()
+                                                    > budget.static_vxl_voxel_thresh;
+                                            let dim_limit =
+                                                oversize.then_some(budget.static_vxl_max_dim);
+                                            let allow_lod = budget.allow_static_lod1 && !oversize;
+                                            let prepared_limb = prepare_voxel_limb_mesh_with_thresh(
+                                                limb,
+                                                dim_limit,
+                                                allow_lod,
+                                                budget.static_vxl_voxel_thresh,
+                                            )
+                                            .map(|mut mesh| {
+                                                let cover = mesh.lod_source.as_ref().and_then(
+                                                    |(grid, size, scale)| {
+                                                        crate::sim::world::CoverGrid::new(
+                                                            grid, *size, *scale,
+                                                        )
+                                                    },
+                                                );
+                                                let (tree_mid, tree_far) = if tree
+                                                    && mesh.lod_source.as_ref().is_some_and(
+                                                        |(_, [x, y, z], _)| (*x).max(*y).max(*z) > 26,
+                                                    ) {
+                                                    (
+                                                        Some(tree_geometry(limb, 26)),
+                                                        Some(tree_geometry(limb, 11)),
+                                                    )
+                                                } else {
+                                                    (None, None)
+                                                };
+                                                mesh.lod_source = None;
+                                                PreparedStaticLimb {
+                                                    mesh,
+                                                    cover,
+                                                    tree_mid,
+                                                    tree_far,
+                                                }
+                                            });
+                                            limbs.push(prepared_limb);
+                                            let base_z =
+                                                limb.bounds[5] + limb.transform[11] * limb.scale;
+                                            max_z_vxl = max_z_vxl.max(base_z);
+                                            infos.push(CustomLimbInfo {
+                                                bounds: limb.bounds,
+                                                scale: limb.scale,
+                                                transform: limb.transform,
+                                            });
+                                        }
+                                        PreparedStaticVxl {
+                                            data: CustomVxlData {
+                                                limbs: infos,
+                                                hva,
+                                                max_height_world: (max_z_vxl * VXL_TO_WORLD_SCALE)
+                                                    .max(0.5),
+                                                has_native_remap,
+                                            },
+                                            limbs,
+                                        }
+                                    });
+                                OverviewWorkerResult::StaticVxl(key, prepared)
+                            }
+                        };
+                        if results.send(out).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .ok()?;
+            Some(Self {
+                requests,
+                ready,
+                in_flight: std::collections::HashSet::new(),
+            })
         }
     }
 }
@@ -523,6 +766,7 @@ impl BridgeGeometry {
                 pos: p.to_array(),
                 normal: normal.to_array(),
                 uv: [finish as u8 as f32, shade],
+                color: [1.0, 1.0, 1.0, 1.0],
             });
         }
         for j in 2..points.len() as u32 {
@@ -1129,6 +1373,7 @@ fn build_procedural_boulder_mesh(
                     pos: p.to_array(),
                     normal: n.to_array(),
                     uv,
+                    color: [1.0, 1.0, 1.0, 1.0],
                 });
             }
             indices.extend_from_slice(&[base_v, base_v + 1, base_v + 2]);
@@ -1377,8 +1622,100 @@ struct WaterField {
     patches: Vec<(u16, u16, i8)>,
 }
 
+#[derive(Clone, Copy, Default)]
+struct LiveCellSnap {
+    present: bool,
+    rx: u16,
+    ry: u16,
+    level: u8,
+    slope_type: u8,
+    land_type: u8,
+    base_land_type: u8,
+    pres_tile_id: u16,
+    pres_sub_tile: u8,
+    draw_variant: u8,
+    final_tile_index: i32,
+    bridge_raw_flags: u32,
+    has_bridge_deck: bool,
+    has_high_bridge_deck: bool,
+    has_structural_bridge: bool,
+    base_ground_walk_blocked: bool,
+    ground_walk_blocked: bool,
+}
+
+struct LiveTerrainSnap {
+    width: u16,
+    height: u16,
+    cells: Vec<LiveCellSnap>,
+}
+
+impl LiveTerrainSnap {
+    fn from_grid(rt: &ResolvedTerrainGrid) -> Self {
+        let width = rt.width();
+        let height = rt.height();
+        let stride = usize::from(width);
+        let mut cells = vec![LiveCellSnap::default(); stride * usize::from(height)];
+        for c in rt.iter() {
+            let x = usize::from(c.rx);
+            let y = usize::from(c.ry);
+            if x >= stride || y >= usize::from(height) {
+                continue;
+            }
+            let (pres_tile_id, pres_sub_tile) = rt.presentation_tile(c);
+            let draw_variant = rt.tactical_draw_variant(c.rx, c.ry).unwrap_or(c.variant);
+            cells[y * stride + x] = LiveCellSnap {
+                present: true,
+                rx: c.rx,
+                ry: c.ry,
+                level: c.level,
+                slope_type: c.slope_type,
+                land_type: c.land_type,
+                base_land_type: c.base_land_type,
+                pres_tile_id,
+                pres_sub_tile,
+                draw_variant,
+                final_tile_index: c.final_tile_index,
+                bridge_raw_flags: c.bridge_facts.raw_flags,
+                has_bridge_deck: c.has_bridge_deck,
+                has_high_bridge_deck: c.high_bridge_deck_level().is_some(),
+                has_structural_bridge: c.bridge_facts.has_structural_bridge(),
+                base_ground_walk_blocked: c.base_ground_walk_blocked,
+                ground_walk_blocked: c.ground_walk_blocked,
+            };
+        }
+        Self {
+            width,
+            height,
+            cells,
+        }
+    }
+
+    #[inline]
+    fn width(&self) -> u16 {
+        self.width
+    }
+
+    #[inline]
+    fn height(&self) -> u16 {
+        self.height
+    }
+
+    #[inline]
+    fn cell(&self, rx: u16, ry: u16) -> Option<&LiveCellSnap> {
+        if rx >= self.width || ry >= self.height {
+            return None;
+        }
+        let c = &self.cells[usize::from(ry) * usize::from(self.width) + usize::from(rx)];
+        c.present.then_some(c)
+    }
+}
+
 impl WaterField {
-    fn new(terrain: Option<&ResolvedTerrainGrid>, grid: &TerrainGrid) -> Self {
+    fn new_from_cells(
+        terrain: Option<&LiveTerrainSnap>,
+        cells: &[crate::map::terrain::TerrainCell],
+        bridge_middle_tiles: Option<&crate::map::theater::BridgeMiddleTiles>,
+    ) -> Self {
         let Some(rt) = terrain else {
             return Self::default();
         };
@@ -1391,16 +1728,16 @@ impl WaterField {
         let mut beach_tiles = HashSet::new();
         use crate::rules::terrain_rules::LandType;
         let water = LandType::Water as u8;
-        let bridge_water = |c: &crate::map::resolved_terrain::ResolvedTerrainCell| {
+        let bridge_water = |c: &LiveCellSnap| {
             if c.land_type == water || (c.base_land_type == water && c.slope_type == 0) {
                 return true;
             }
             // Bridge middle TMPs can encode the river bed as Rock or Rough.
             // Require water on both sides at this exact level. Never extend
             // water over an approach, a dry ravine or an elevated road.
-            if c.slope_type != 0 || !(c.has_bridge_deck || c.bridge_facts.has_structural_bridge()
-                || grid.bridge_middle_tiles.as_ref().is_some_and(|m|
-                    m.tile_ids.contains(&rt.presentation_tile(c).0))) {
+            if c.slope_type != 0 || !(c.has_bridge_deck || c.has_structural_bridge
+                || bridge_middle_tiles.is_some_and(|m|
+                    m.tile_ids.contains(&c.pres_tile_id))) {
                 return false;
             }
             let reaches = |dx: i32, dz: i32| {
@@ -1410,14 +1747,14 @@ impl WaterField {
                     let Some(n) = rt.cell(x as u16, z as u16) else { return false; };
                     if n.level != c.level || n.slope_type != 0 { return false; }
                     if n.land_type == water || n.base_land_type == water { return true; }
-                    if !n.has_bridge_deck && !n.bridge_facts.has_structural_bridge()
+                    if !n.has_bridge_deck && !n.has_structural_bridge
                         && n.final_tile_index != c.final_tile_index { return false; }
                 }
                 false
             };
             (reaches(1, 0) && reaches(-1, 0)) || (reaches(0, 1) && reaches(0, -1))
         };
-        for cell in &grid.cells {
+        for cell in cells {
             let Some(c) = rt.cell(cell.rx, cell.ry) else {
                 continue;
             };
@@ -1569,7 +1906,7 @@ impl WaterField {
         cnt
     }
 
-    fn corners(&self, x: u16, z: u16, cell: Option<&crate::map::resolved_terrain::ResolvedTerrainCell>) -> [[f32; 2]; 4] {
+    fn corners(&self, x: u16, z: u16, cell: Option<&LiveCellSnap>) -> [[f32; 2]; 4] {
         use crate::rules::terrain_rules::LandType;
         if self.stride == 0 {
             return [[0.; 2]; 4];
@@ -1584,7 +1921,7 @@ impl WaterField {
             // receive mixed `mode = 2.0` so shorelines follow exact RA2 beaches without square water bleed!
             let is_coastal_rock_or_apron = c.slope_type == 0
                 && !c.has_bridge_deck
-                && !c.bridge_facts.has_structural_bridge()
+                && !c.has_structural_bridge
                 && (c.land_type == LandType::Rock as u8 || c.land_type == LandType::Rough as u8)
                 && self.touches_same_level_water(
                     x,
@@ -1971,29 +2308,212 @@ impl WaterReflection {
 // Compare the inputs baked into terrain vertices, shorelines and bridge
 // edges in slices. A static map used to re-upload the whole mesh every 30
 // frames and invalidate the fog boundary at the same time.
-#[derive(PartialEq)]
+#[derive(PartialEq, Eq)]
 struct TerrainSample {
-    base: (u16, u16, u16, u8, u8, u8),
-    tint: [f32; 3],
-    live: Option<((u16, u8), u8, i32, u8, u8, u8, u8, u32, bool, bool)>,
+    base_structural: (u16, u16, u8),
+    base_cosmetic: (u16, u8, u8),
+    tint_q: [u8; 3],
+    live_structural: Option<(u8, u8, u8, u8, u32, bool, bool)>,
+    live_cosmetic: Option<((u16, u8), u8)>,
+}
+
+#[inline]
+fn terrain_structural_land_class(land_type: u8) -> u8 {
+    use crate::rules::terrain_rules::LandType;
+    if land_type == LandType::Water as u8 {
+        1
+    } else if land_type == LandType::Beach as u8 {
+        2
+    } else {
+        // Clear, Tiberium, Road, Rough, Rock, Wall, Building, Weed changes from unit/building
+        // placement or ore harvesting must NOT trigger 30-frame structural terrain rebuilds!
+        0
+    }
 }
 
 impl TerrainSample {
+    fn quantize_tint(t: [f32; 3]) -> [u8; 3] {
+        [
+            (t[0].clamp(0.0, 2.0) * 63.0).round() as u8,
+            (t[1].clamp(0.0, 2.0) * 63.0).round() as u8,
+            (t[2].clamp(0.0, 2.0) * 63.0).round() as u8,
+        ]
+    }
+
+    fn read_from_snap_with_tint(
+        cell: &crate::map::terrain::TerrainCell,
+        live: Option<&LiveTerrainSnap>,
+        tint: [f32; 3],
+    ) -> Self {
+        const TERRAIN_BRIDGE_MASK: u32 = crate::map::bridge_facts::BRIDGE_FLAG_STRUCTURAL
+            | crate::map::bridge_facts::BRIDGE_FLAG_TRANSITION
+            | crate::map::bridge_facts::BRIDGE_FLAG_DESTROYED_OR_RAMP;
+        let xy = (cell.rx, cell.ry);
+        let (live_structural, live_cosmetic) = match live.and_then(|rt| rt.cell(xy.0, xy.1)) {
+            Some(c) => (
+                Some((
+                    c.level,
+                    c.slope_type,
+                    terrain_structural_land_class(c.land_type),
+                    terrain_structural_land_class(c.base_land_type),
+                    c.bridge_raw_flags & TERRAIN_BRIDGE_MASK,
+                    c.has_bridge_deck,
+                    c.has_high_bridge_deck,
+                )),
+                Some(((c.pres_tile_id, c.pres_sub_tile), c.draw_variant)),
+            ),
+            None => (None, None),
+        };
+        Self {
+            base_structural: (xy.0, xy.1, cell.z),
+            base_cosmetic: (cell.tile_id, cell.sub_tile, cell.variant),
+            tint_q: Self::quantize_tint(tint),
+            live_structural,
+            live_cosmetic,
+        }
+    }
+
+    fn read_with_tint(
+        cell: &crate::map::terrain::TerrainCell,
+        live: Option<&ResolvedTerrainGrid>,
+        tint: [f32; 3],
+    ) -> Self {
+        const TERRAIN_BRIDGE_MASK: u32 = crate::map::bridge_facts::BRIDGE_FLAG_STRUCTURAL
+            | crate::map::bridge_facts::BRIDGE_FLAG_TRANSITION
+            | crate::map::bridge_facts::BRIDGE_FLAG_DESTROYED_OR_RAMP;
+        let xy = (cell.rx, cell.ry);
+        let (live_structural, live_cosmetic) = match live.and_then(|rt| rt.cell(xy.0, xy.1)) {
+            Some(c) => {
+                let rt = live.unwrap();
+                (
+                    Some((
+                        c.level,
+                        c.slope_type,
+                        terrain_structural_land_class(c.land_type),
+                        terrain_structural_land_class(c.base_land_type),
+                        c.bridge_facts.raw_flags & TERRAIN_BRIDGE_MASK,
+                        c.has_bridge_deck,
+                        c.high_bridge_deck_level().is_some(),
+                    )),
+                    Some((
+                        rt.presentation_tile(c),
+                        rt.tactical_draw_variant(xy.0, xy.1).unwrap_or(c.variant),
+                    )),
+                )
+            }
+            None => (None, None),
+        };
+        Self {
+            base_structural: (xy.0, xy.1, cell.z),
+            base_cosmetic: (cell.tile_id, cell.sub_tile, cell.variant),
+            tint_q: Self::quantize_tint(tint),
+            live_structural,
+            live_cosmetic,
+        }
+    }
+
     fn read(
         cell: &crate::map::terrain::TerrainCell,
         live: Option<&ResolvedTerrainGrid>,
         lighting: Option<&CellLightGrid>,
     ) -> Self {
-        let xy = (cell.rx, cell.ry);
-        Self {
-            base: (xy.0, xy.1, cell.tile_id, cell.sub_tile, cell.variant, cell.z),
-            tint: lighting.map_or(cell.tint, |l| l.terrain_tile_tint_at(xy)),
-            live: live.and_then(|rt| {
-                let c = rt.cell(xy.0, xy.1)?;
-                Some((rt.presentation_tile(c), rt.tactical_draw_variant(xy.0, xy.1).unwrap_or(c.variant),
-                    c.final_tile_index, c.level, c.slope_type, c.land_type, c.base_land_type,
-                    c.bridge_facts.raw_flags, c.has_bridge_deck, c.high_bridge_deck_level().is_some()))
-            }),
+        let tint = lighting.map_or(cell.tint, |l| l.terrain_tile_tint_at((cell.rx, cell.ry)));
+        Self::read_with_tint(cell, live, tint)
+    }
+
+    fn structural_eq(&self, other: &Self) -> bool {
+        self.base_structural == other.base_structural
+            && self.live_structural == other.live_structural
+    }
+
+    fn cosmetic_eq(&self, other: &Self) -> bool {
+        self.base_cosmetic == other.base_cosmetic
+            && self.tint_q == other.tint_q
+            && self.live_cosmetic == other.live_cosmetic
+    }
+}
+
+struct TerrainMeshJob {
+    generation: u64,
+    cells: Vec<crate::map::terrain::TerrainCell>,
+    bridge_middle_tiles: Option<crate::map::theater::BridgeMiddleTiles>,
+    live_terrain: Option<LiveTerrainSnap>,
+    tints: Option<Vec<[f32; 3]>>,
+    atlas: std::sync::Arc<crate::render::tile_atlas::TileAtlasLookup>,
+}
+
+struct TerrainMeshBuilt {
+    generation: u64,
+    vertices: Vec<TerrainVertex>,
+    indices: Vec<u32>,
+    water: WaterField,
+    samples: Vec<TerrainSample>,
+}
+
+struct TerrainMeshWorker {
+    requests: std::sync::mpsc::SyncSender<TerrainMeshJob>,
+    ready: std::sync::mpsc::Receiver<Option<TerrainMeshBuilt>>,
+    in_flight: bool,
+}
+
+impl TerrainMeshWorker {
+    fn start() -> Option<Self> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (requests, jobs) = std::sync::mpsc::sync_channel::<TerrainMeshJob>(1);
+            let (results, ready) = std::sync::mpsc::sync_channel::<Option<TerrainMeshBuilt>>(1);
+            std::thread::Builder::new()
+                .name("world-3d-terrain-mesh".into())
+                .spawn(move || {
+                    for job in jobs {
+                        let built = build_terrain_mesh_cpu(
+                            &job.cells,
+                            job.bridge_middle_tiles.as_ref(),
+                            job.live_terrain.as_ref(),
+                            job.tints.as_deref(),
+                            &job.atlas,
+                        )
+                        .map(|(vertices, indices, water)| {
+                            let samples: Vec<TerrainSample> = job
+                                .cells
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, cell)| {
+                                    let tint = job
+                                        .tints
+                                        .as_deref()
+                                        .and_then(|t| t.get(idx).copied())
+                                        .unwrap_or(cell.tint);
+                                    TerrainSample::read_from_snap_with_tint(
+                                        cell,
+                                        job.live_terrain.as_ref(),
+                                        tint,
+                                    )
+                                })
+                                .collect();
+                            TerrainMeshBuilt {
+                                generation: job.generation,
+                                vertices,
+                                indices,
+                                water,
+                                samples,
+                            }
+                        });
+                        if results.send(built).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .ok()?;
+            Some(Self {
+                requests,
+                ready,
+                in_flight: false,
+            })
         }
     }
 }
@@ -2002,7 +2522,8 @@ struct TerrainMeshCache {
     water: WaterField,
     samples: Vec<TerrainSample>,
     checks: u64,
-    dirty: bool,
+    structural_dirty: bool,
+    cosmetic_dirty: bool,
     frame_built: u64,
     vbuf: wgpu::Buffer,
     ibuf: wgpu::Buffer,
@@ -2639,6 +3160,7 @@ impl SunShadow {
 
 struct ScenePipelines {
     terrain: wgpu::RenderPipeline,
+    outer_terrain: wgpu::RenderPipeline,
     skybox: wgpu::RenderPipeline,
     voxel: wgpu::RenderPipeline,
     billboard: wgpu::RenderPipeline,
@@ -2656,6 +3178,7 @@ pub struct World3DRenderer {
     voxel_shadow_pipeline: wgpu::RenderPipeline,
     mesh_shadow_pipeline: wgpu::RenderPipeline,
     soft_fx_depth_bgl: wgpu::BindGroupLayout,
+    soft_fx_depth_sampler: wgpu::Sampler,
     soft_fx_fallback_depth_bg: wgpu::BindGroup,
     soft_fx_depth_bg: Option<((u32, u32), wgpu::BindGroup)>,
     cam_bgl: wgpu::BindGroupLayout,
@@ -2687,13 +3210,20 @@ pub struct World3DRenderer {
     border_theater: f32,
     border_base_y: f32,
     fog_cells: Vec<(u16, u16)>,
-    fog_shape: Option<(Option<crate::map::playfield::PlayfieldBounds>, u64)>,
+    fog_shape: Option<(Option<crate::map::playfield::PlayfieldBounds>, u16, u16)>,
+    fog_last_update_frame: u64,
+    bridge_cell_cache_dims: (u16, u16),
+    bridge_cell_cache_frame: u64,
+    bridge_cell_cache: Vec<(u16, u16)>,
     sdr: ScenePipelines,
     hdr: ScenePipelines,
     hud_solid_pipeline: wgpu::RenderPipeline,
     hud_additive_pipeline: wgpu::RenderPipeline,
     terrain_cache: Option<TerrainMeshCache>,
+    terrain_worker: Option<TerrainMeshWorker>,
+    terrain_generation: u64,
     outer_terrain: Option<OuterTerrainMesh>,
+    outer_map_tint: [f32; 3],
     clear_tile_center_uv: [f32; 2],
     pub(crate) pilot_wake: PilotWake,
     drone_gaits: Option<HashMap<u64, DroneGait>>,
@@ -2720,6 +3250,7 @@ pub struct World3DRenderer {
     static_vxl_vram_bytes: usize,
     vram_budget: VramBudget,
     close_worker: Option<ClosePoseWorker>,
+    overview_worker: Option<OverviewPoseWorker>,
     pose_loads_this_frame: u32,
     voxel_instance_buf: Option<(wgpu::Buffer, usize)>,
     billboard_instance_buf: Option<(wgpu::Buffer, usize)>,
@@ -2734,6 +3265,8 @@ pub struct World3DRenderer {
     custom_assets_root: Option<std::path::PathBuf>,
     unit_calibrations: crate::render::unit_calibration::UnitCalibrationStore,
     mc_shaderpacks: crate::render::mc_shaderpack::McShaderpackStore,
+    storm_sky_t: f32,
+    storm_sky_last_secs: Option<f64>,
     mc_post: crate::render::mc_post::McPostProcessor,
     first_person_lens: bool,
     iris_runtime: Option<crate::render::iris_runtime::IrisRuntime>,
@@ -3860,6 +4393,99 @@ fn build_outer_terrain_mesh(
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn world_3d_pipeline_cache_path() -> Option<std::path::PathBuf> {
+    let dir = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .map(|base| base.join("RedShift-5D"))
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        })?;
+    let _ = std::fs::create_dir_all(&dir);
+    Some(dir.join("world_3d_pipeline_cache.bin"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn world_3d_shader_cache_tag() -> [u8; 16] {
+    const MAGIC: &[u8; 8] = b"R5DPC001";
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in SHADER_SOURCE.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(MAGIC);
+    out[8..16].copy_from_slice(&h.to_le_bytes());
+    out
+}
+
+fn open_world_3d_pipeline_cache(device: &wgpu::Device) -> Option<wgpu::PipelineCache> {
+    if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
+        return None;
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = device;
+        return None;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let tag = world_3d_shader_cache_tag();
+        let initial = world_3d_pipeline_cache_path()
+            .and_then(|path| std::fs::read(path).ok())
+            .filter(|bytes| bytes.len() > 16 && bytes[..16] == tag)
+            .map(|bytes| bytes[16..].to_vec());
+        if let Some(ref data) = initial {
+            log::info!(
+                "Loaded World3DRenderer pipeline cache ({} bytes)",
+                data.len()
+            );
+        }
+        // SAFETY: Data is tagged with our shader hash and written only by wgpu's
+        // own `PipelineCache::get_data`; `fallback: true` guarantees safe recovery
+        // if the GPU driver or version rejects the cached binary.
+        let cache = unsafe {
+            device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                label: Some("world_3d_pipeline_cache"),
+                data: initial.as_deref(),
+                fallback: true,
+            })
+        };
+        Some(cache)
+    }
+}
+
+fn save_world_3d_pipeline_cache(cache: &wgpu::PipelineCache) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = cache;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let Some(data) = cache.get_data() else {
+            return;
+        };
+        let Some(path) = world_3d_pipeline_cache_path() else {
+            return;
+        };
+        let tag = world_3d_shader_cache_tag();
+        let mut buf = Vec::with_capacity(16 + data.len());
+        buf.extend_from_slice(&tag);
+        buf.extend_from_slice(&data);
+        let tmp = path.with_extension("bin.tmp");
+        if std::fs::write(&tmp, &buf).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+            log::info!(
+                "Saved World3DRenderer pipeline cache ({} bytes) to {}",
+                data.len(),
+                path.display()
+            );
+        }
+    }
+}
+
 impl World3DRenderer {
     pub fn new(
         device: &wgpu::Device,
@@ -3870,6 +4496,7 @@ impl World3DRenderer {
             label: Some("world_3d.wgsl"),
             source: wgpu::ShaderSource::Wgsl(SHADER_SOURCE.into()),
         });
+        let pipeline_cache = open_world_3d_pipeline_cache(device);
 
         let cam_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("world_3d_cam_bgl"),
@@ -4197,7 +4824,12 @@ impl World3DRenderer {
                 })],
                 compilation_options: Default::default(),
             },
-            fragment: None,
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_shadow_terrain"),
+                targets: &[],
+                compilation_options: Default::default(),
+            }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 ..Default::default()
@@ -4216,20 +4848,37 @@ impl World3DRenderer {
             }),
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
-            cache: None,
+            cache: pipeline_cache.as_ref(),
         });
         let soft_fx_depth_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("world_3d_soft_fx_depth_bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Depth,
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+            ],
+        });
+        let soft_fx_depth_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("world_3d_soft_fx_depth_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
         });
         let soft_fx_fallback_depth_view = device
             .create_texture(&wgpu::TextureDescriptor {
@@ -4246,10 +4895,16 @@ impl World3DRenderer {
         let soft_fx_fallback_depth_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("world_3d_soft_fx_fallback_depth_bg"),
             layout: &soft_fx_depth_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&soft_fx_fallback_depth_view),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&soft_fx_fallback_depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&soft_fx_depth_sampler),
+                },
+            ],
         });
         let fx_alpha_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("world_3d_fx_alpha_layout"),
@@ -4315,7 +4970,7 @@ impl World3DRenderer {
             depth_stencil: depth_stencil.clone(),
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
-            cache: None,
+            cache: pipeline_cache.as_ref(),
         });
 
         let billboard_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -4343,10 +4998,11 @@ impl World3DRenderer {
             bind_group_layouts: &[Some(&cam_bgl), Some(batch.texture_bind_group_layout())],
             immediate_size: 0,
         });
-        let mesh_vert_attrs = wgpu::vertex_attr_array![
-            0 => Float32x3,
-            1 => Float32x3,
-            2 => Float32x2,
+        let mesh_vert_attrs = [
+            wgpu::VertexAttribute { offset: 0, shader_location: 0, format: wgpu::VertexFormat::Float32x3 },
+            wgpu::VertexAttribute { offset: 12, shader_location: 1, format: wgpu::VertexFormat::Float32x3 },
+            wgpu::VertexAttribute { offset: 24, shader_location: 2, format: wgpu::VertexFormat::Float32x2 },
+            wgpu::VertexAttribute { offset: 32, shader_location: 9, format: wgpu::VertexFormat::Float32x4 },
         ];
         let mesh_inst_attrs = wgpu::vertex_attr_array![
             3 => Float32x4,
@@ -4391,7 +5047,7 @@ impl World3DRenderer {
             depth_stencil: depth_stencil.clone(),
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
-            cache: None,
+            cache: pipeline_cache.as_ref(),
         });
 
         let fx_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -4474,7 +5130,32 @@ impl World3DRenderer {
                 depth_stencil: depth_stencil.clone(),
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
-                cache: None,
+                cache: pipeline_cache.as_ref(),
+            });
+            let outer_terrain = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("world_3d_outer_terrain_pipeline"),
+                layout: Some(&terrain_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_terrain"),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<TerrainVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &terrain_attrs,
+                    })],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_outer_terrain"),
+                    targets: &[ct.clone()],
+                    compilation_options: Default::default(),
+                }),
+                primitive: prim,
+                depth_stencil: depth_stencil.clone(),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: pipeline_cache.as_ref(),
             });
             let voxel = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("world_3d_voxel_pipeline"),
@@ -4495,7 +5176,7 @@ impl World3DRenderer {
                 depth_stencil: depth_stencil.clone(),
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
-                cache: None,
+                cache: pipeline_cache.as_ref(),
             });
             let billboard = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("world_3d_billboard_pipeline"),
@@ -4520,7 +5201,7 @@ impl World3DRenderer {
                 depth_stencil: depth_stencil.clone(),
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
-                cache: None,
+                cache: pipeline_cache.as_ref(),
             });
             let mesh = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("world_3d_mesh_pipeline"),
@@ -4541,7 +5222,7 @@ impl World3DRenderer {
                 depth_stencil: depth_stencil.clone(),
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
-                cache: None,
+                cache: pipeline_cache.as_ref(),
             });
             let mesh_blend = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("world_3d_mesh_blend_pipeline"),
@@ -4562,7 +5243,7 @@ impl World3DRenderer {
                 depth_stencil: mesh_blend_depth.clone(),
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
-                cache: None,
+                cache: pipeline_cache.as_ref(),
             });
             let fx_buf = &[Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<crate::render::world_3d_fx::FxVertex3D>() as u64,
@@ -4588,7 +5269,7 @@ impl World3DRenderer {
                 depth_stencil: depth_stencil.clone(),
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
-                cache: None,
+                cache: pipeline_cache.as_ref(),
             });
             let fx_alpha = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("world_3d_fx_alpha_pipeline"),
@@ -4609,7 +5290,7 @@ impl World3DRenderer {
                 depth_stencil: fx_add_depth.clone(),
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
-                cache: None,
+                cache: pipeline_cache.as_ref(),
             });
             let fx_additive = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("world_3d_fx_additive_pipeline"),
@@ -4630,7 +5311,7 @@ impl World3DRenderer {
                 depth_stencil: fx_add_depth.clone(),
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
-                cache: None,
+                cache: pipeline_cache.as_ref(),
             });
             let skybox = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("world_3d_skybox_pipeline"),
@@ -4651,10 +5332,11 @@ impl World3DRenderer {
                 depth_stencil: sky_depth.clone(),
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
-                cache: None,
+                cache: pipeline_cache.as_ref(),
             });
             ScenePipelines {
                 terrain,
+                outer_terrain,
                 skybox,
                 voxel,
                 billboard,
@@ -4705,7 +5387,7 @@ impl World3DRenderer {
             depth_stencil: hud_depth.clone(),
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
-            cache: None,
+            cache: pipeline_cache.as_ref(),
         });
         let hud_additive_pipeline =
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -4751,10 +5433,13 @@ impl World3DRenderer {
                 depth_stencil: hud_depth,
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
-                cache: None,
+                cache: pipeline_cache.as_ref(),
             });
 
         let vram_budget = VramBudget::detect();
+        if let Some(cache) = pipeline_cache.as_ref() {
+            save_world_3d_pipeline_cache(cache);
+        }
         log::info!(
             "World3DRenderer VRAM budget: {} (static_vxl={} MiB, max_dim={}, pose={} MiB, close_pose={} MiB, max_shadow={}px)",
             vram_budget.tier_name,
@@ -4767,6 +5452,7 @@ impl World3DRenderer {
         let mut renderer = Self {
             reflection, shadows, terrain_shadow_pipeline, voxel_shadow_pipeline, mesh_shadow_pipeline,
             soft_fx_depth_bgl,
+            soft_fx_depth_sampler,
             soft_fx_fallback_depth_bg,
             soft_fx_depth_bg: None,
             cam_bgl,
@@ -4799,12 +5485,19 @@ impl World3DRenderer {
             border_base_y: 0.0,
             fog_cells: Vec::new(),
             fog_shape: None,
+            fog_last_update_frame: 0,
+            bridge_cell_cache_dims: (0, 0),
+            bridge_cell_cache_frame: 0,
+            bridge_cell_cache: Vec::new(),
             sdr,
             hdr,
             hud_solid_pipeline,
             hud_additive_pipeline,
             terrain_cache: None,
+            terrain_worker: None,
+            terrain_generation: 0,
             outer_terrain: None,
+            outer_map_tint: [1.0, 1.0, 1.0],
             clear_tile_center_uv: [0.0, 0.0],
             pilot_wake: PilotWake::default(),
             drone_gaits: None,
@@ -4831,6 +5524,7 @@ impl World3DRenderer {
             static_vxl_vram_bytes: 0,
             vram_budget,
             close_worker: None,
+            overview_worker: None,
             pose_loads_this_frame: 0,
             voxel_instance_buf: None,
             billboard_instance_buf: None,
@@ -4845,6 +5539,8 @@ impl World3DRenderer {
             custom_assets_root: None,
             unit_calibrations: crate::render::unit_calibration::UnitCalibrationStore::load_from_root(None),
             mc_shaderpacks: crate::render::mc_shaderpack::McShaderpackStore::new(default_shaderpack_roots(None)),
+            storm_sky_t: 0.0,
+            storm_sky_last_secs: None,
             mc_post: crate::render::mc_post::McPostProcessor::new(device, surface_format),
             first_person_lens: false,
             iris_runtime: None,
@@ -4883,6 +5579,7 @@ impl World3DRenderer {
             self.infantry_pose_sequences = None;
             self.infantry_rigs = InfantryRig::load(self.custom_assets_root.as_deref());
             self.close_worker = None;
+            self.overview_worker = None;
             self.close_pose_bytes = 0;
             for (key, (_, _, count)) in self.pose_lru.drain() {
                 for i in 0..count {
@@ -5195,6 +5892,26 @@ impl World3DRenderer {
         self.mc_shaderpacks.reset_active();
     }
 
+    pub fn reset_active_mc_shaderpack_to_neutral(&mut self) {
+        self.mc_shaderpacks.reset_active_to_neutral();
+    }
+
+    pub fn user_lighting(&self) -> &crate::render::mc_shaderpack::UserLightingConfig {
+        self.mc_shaderpacks.user_lighting()
+    }
+
+    pub fn user_lighting_mut(&mut self) -> &mut crate::render::mc_shaderpack::UserLightingConfig {
+        self.mc_shaderpacks.user_lighting_mut()
+    }
+
+    pub fn save_user_lighting(&mut self) {
+        self.mc_shaderpacks.save_user_lighting();
+    }
+
+    pub fn reset_user_lighting(&mut self) {
+        self.mc_shaderpacks.reset_user_lighting();
+    }
+
     pub fn reload_mc_shaderpacks(&mut self) {
         self.mc_shaderpacks.reload_external();
     }
@@ -5209,6 +5926,21 @@ impl World3DRenderer {
 
     pub fn advance_mc_env(&mut self, now_secs: f64) {
         self.mc_shaderpacks.advance_env(now_secs);
+    }
+
+    /// Smoothly blend overcast storm sky `[0..1]` while a Lightning Storm superweapon rages.
+    pub fn step_storm_sky(&mut self, raging: bool, now_secs: f64) -> f32 {
+        let dt = self
+            .storm_sky_last_secs
+            .map(|prev| (now_secs - prev).clamp(0.0, 0.25) as f32)
+            .unwrap_or(0.0);
+        self.storm_sky_last_secs = Some(now_secs);
+        if raging {
+            self.storm_sky_t = (self.storm_sky_t + dt * 0.85).min(1.0);
+        } else {
+            self.storm_sky_t = (self.storm_sky_t - dt * 0.42).max(0.0);
+        }
+        self.storm_sky_t
     }
 
     pub fn reset_mc_env(&mut self) {
@@ -5259,12 +5991,50 @@ impl World3DRenderer {
 
     pub fn invalidate_map_cache(&mut self) {
         self.terrain_cache = None;
+        self.terrain_generation = self.terrain_generation.wrapping_add(1);
         self.fog_shape = None;
+        self.fog_last_update_frame = 0;
+        self.bridge_cell_cache_dims = (0, 0);
+        self.bridge_cell_cache_frame = 0;
+        self.bridge_cell_cache.clear();
+        self.storm_sky_t = 0.0;
+        self.storm_sky_last_secs = None;
         self.pilot_wake = PilotWake::default();
         if let Some(gaits) = &mut self.drone_gaits {
             gaits.clear();
         }
         self.custom_glbs.retain(|k, _| !k.starts_with("@DECK/"));
+    }
+
+    /// Return the cached list of map cells that carry bridge flags or bridge overlays,
+    /// avoiding two full 64k-cell grid scans per 3D frame on large maps.
+    pub(crate) fn cached_bridge_cells(
+        &mut self,
+        terrain: &ResolvedTerrainGrid,
+        overlays: &crate::sim::overlay_grid::OverlayGrid,
+        is_bridge_overlay: impl Fn(u8) -> bool,
+    ) -> &[(u16, u16)] {
+        let dims = (terrain.width(), terrain.height());
+        let stale = self.bridge_cell_cache_dims != dims
+            || self.frame_counter.saturating_sub(self.bridge_cell_cache_frame) >= 180;
+        if stale {
+            self.bridge_cell_cache.clear();
+            for cell in terrain.iter() {
+                let has_flags = cell.has_bridge_deck
+                    || cell.bridge_facts.raw_flags != 0
+                    || cell.high_bridge_deck_level().is_some();
+                let has_overlay = overlays
+                    .cell(cell.rx, cell.ry)
+                    .overlay_id
+                    .is_some_and(&is_bridge_overlay);
+                if has_flags || has_overlay {
+                    self.bridge_cell_cache.push((cell.rx, cell.ry));
+                }
+            }
+            self.bridge_cell_cache_dims = dims;
+            self.bridge_cell_cache_frame = self.frame_counter;
+        }
+        &self.bridge_cell_cache
     }
 
     /// Release ALL map-scoped GPU meshes (buildings, trees, units, infantry poses, terrain)
@@ -5282,6 +6052,8 @@ impl World3DRenderer {
         self.custom_glbs.clear();
         self.pose_lru.clear();
         self.close_worker = None;
+        self.overview_worker = None;
+        self.terrain_worker = None;
         self.pose_vram_bytes = 0;
         self.close_pose_bytes = 0;
         self.static_vxl_vram_bytes = 0;
@@ -5307,6 +6079,170 @@ impl World3DRenderer {
         self.terrain_cache.as_ref().is_some_and(|c| c.water.is_water(x, z))
     }
 
+    pub(crate) fn is_custom_vxl_resident(&self, type_id: &str) -> bool {
+        let key = type_id.to_ascii_uppercase();
+        self.custom_vxls.contains_key(&key)
+    }
+
+    pub(crate) fn request_overview_pose_async(&mut self, type_id: &str) {
+        let key = type_id.to_ascii_uppercase();
+        if self.custom_vxls.contains_key(&key) {
+            return;
+        }
+        if self.overview_worker.is_none() {
+            self.overview_worker =
+                OverviewPoseWorker::start(self.custom_assets_root.clone(), self.vram_budget);
+        }
+        if let Some(worker) = self.overview_worker.as_mut()
+            && !worker.in_flight.contains(&key)
+            && worker
+                .requests
+                .try_send(OverviewWorkerReq::Pose(key.clone()))
+                .is_ok()
+        {
+            worker.in_flight.insert(key);
+        }
+    }
+
+    /// Background-stream a static building/unit custom `.vxl` off the main thread
+    /// so mid-match AI base construction never stalls greedy-meshing large buildings.
+    pub(crate) fn request_static_vxl_async(&mut self, type_id: &str) {
+        if self.static_vxl_vram_bytes >= self.vram_budget.static_vxl_budget {
+            return;
+        }
+        let key = type_id.to_ascii_uppercase();
+        if self.custom_vxls.contains_key(&key) {
+            return;
+        }
+        if self.overview_worker.is_none() {
+            self.overview_worker =
+                OverviewPoseWorker::start(self.custom_assets_root.clone(), self.vram_budget);
+        }
+        if let Some(worker) = self.overview_worker.as_mut()
+            && !worker.in_flight.contains(&key)
+            && worker
+                .requests
+                .try_send(OverviewWorkerReq::StaticVxl(key.clone()))
+                .is_ok()
+        {
+            worker.in_flight.insert(key);
+        }
+    }
+
+    pub(crate) fn drain_overview_poses(&mut self, device: &wgpu::Device) {
+        const MAX_UPLOADS_PER_FRAME: usize = 3;
+        let mut uploaded_now = 0usize;
+        while uploaded_now < MAX_UPLOADS_PER_FRAME {
+            let received = match self.overview_worker.as_mut() {
+                Some(worker) => match worker.ready.try_recv() {
+                    Ok(item) => {
+                        let key = match &item {
+                            OverviewWorkerResult::Pose(k, _)
+                            | OverviewWorkerResult::StaticVxl(k, _) => k.as_str(),
+                        };
+                        worker.in_flight.remove(key);
+                        Some(item)
+                    }
+                    Err(_) => None,
+                },
+                None => None,
+            };
+            let Some(result) = received else {
+                break;
+            };
+            match result {
+                OverviewWorkerResult::Pose(key, prepared) => {
+                    if self.custom_vxls.contains_key(&key) {
+                        continue;
+                    }
+                    if let Some(mut item) = prepared {
+                        let mut mesh_bytes_total = 0usize;
+                        let limb_count = item.meshes.len();
+                        for (limb_idx, mesh) in item.meshes.into_iter().enumerate() {
+                            let mesh_key = VoxelMeshKey::new(&key, 0, 0, limb_idx);
+                            let uploaded = mesh.and_then(|m| m.try_upload(device, None));
+                            if let Some(m) = uploaded.as_ref() {
+                                mesh_bytes_total = mesh_bytes_total.saturating_add(m.gpu_bytes);
+                            }
+                            self.voxel_meshes.insert(mesh_key, uploaded);
+                        }
+                        let arc = std::sync::Arc::new(item.data);
+                        item.pose.model = Some(arc.clone());
+                        self.baked_poses
+                            .insert(&key, self.frame_counter, item.pose, POSE_RAM_LIMIT);
+                        self.pose_vram_bytes = self.pose_vram_bytes.saturating_add(mesh_bytes_total);
+                        self.pose_lru
+                            .insert(key.clone(), (self.frame_counter, mesh_bytes_total, limb_count));
+                        self.custom_vxls.insert(key, Some(arc));
+                        uploaded_now += 1;
+                    } else {
+                        self.custom_vxls.insert(key, None);
+                    }
+                }
+                OverviewWorkerResult::StaticVxl(key, prepared) => {
+                    if self.custom_vxls.contains_key(&key) {
+                        continue;
+                    }
+                    if let Some(mut item) = prepared {
+                        if self.static_vxl_vram_bytes >= self.vram_budget.static_vxl_budget {
+                            if self.close_pose_bytes > 0 {
+                                self.evict_old_infantry_poses(true);
+                            }
+                            if self.pose_vram_bytes > self.vram_budget.pose_vram_limit / 2 {
+                                self.evict_old_infantry_poses(false);
+                            }
+                            if self.static_vxl_vram_bytes >= self.vram_budget.static_vxl_budget {
+                                continue;
+                            }
+                        }
+                        if key == "DRON" && item.data.limbs.len() > 1 {
+                            self.drone_gaits.get_or_insert_with(HashMap::new);
+                        }
+                        if let Some(rig) = key
+                            .strip_prefix(CAST_PREFIX)
+                            .and_then(|id| self.infantry_rigs.get(id))
+                        {
+                            item.data.max_height_world = rig.height;
+                        }
+                        for (limb_idx, limb_opt) in item.limbs.into_iter().enumerate() {
+                            let mesh_key = VoxelMeshKey::new(&key, 0, 0, limb_idx);
+                            let uploaded = limb_opt.and_then(|limb| {
+                                let lod1 = limb
+                                    .tree_mid
+                                    .and_then(|(v, i)| upload_voxel_lod(device, &v, &i));
+                                let far = limb
+                                    .tree_far
+                                    .and_then(|(v, i)| upload_voxel_lod(device, &v, &i));
+                                let mut gpu = limb.mesh.try_upload(device, lod1)?;
+                                if let Some(buffers) = far {
+                                    gpu.gpu_bytes = gpu.gpu_bytes.saturating_add(
+                                        (buffers.vbuf.size() + buffers.ibuf.size()) as usize,
+                                    );
+                                    gpu.tree_far = Some(buffers);
+                                }
+                                gpu.cover = limb.cover;
+                                Some(gpu)
+                            });
+                            if let Some(m) = uploaded.as_ref() {
+                                self.static_vxl_vram_bytes =
+                                    self.static_vxl_vram_bytes.saturating_add(m.gpu_bytes);
+                            }
+                            self.voxel_meshes.insert(mesh_key, uploaded);
+                        }
+                        self.custom_vxls.insert(key, Some(std::sync::Arc::new(item.data)));
+                        // Cap static building GPU uploads to 1 per frame to stay under 0.3 ms.
+                        uploaded_now = MAX_UPLOADS_PER_FRAME;
+                    } else {
+                        if let Some(id) = key.strip_prefix(CAST_PREFIX) {
+                            self.infantry_rigs.remove(id);
+                        }
+                        self.custom_vxls.insert(key, None);
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn infantry_pose_frame(
         &mut self, unit: &str, action: i32, stage: i32, span: i32, old_clock: u32, tick_30: u32,
     ) -> Option<(String, u32)> {
@@ -5317,6 +6253,23 @@ impl World3DRenderer {
             return Some((format!("{CAST_PREFIX}{canonical}"), frame));
         }
         self.resolve_infantry_pose_key(unit, action, stage, span, old_clock).map(|key| (key, 0))
+    }
+
+    /// Non-blocking infantry pose lookup for live gameplay frames: cold disk `.vxl`
+    /// files (including death clips and newly spawned unit actions) are queued to
+    /// `OverviewPoseWorker` off the main thread while reusing the nearest resident
+    /// frame or `IDLE/000` until uploaded.
+    pub(crate) fn infantry_pose_frame_async(
+        &mut self, unit: &str, action: i32, stage: i32, span: i32, old_clock: u32, tick_30: u32,
+    ) -> Option<(String, u32)> {
+        let canonical = infantry_model(unit);
+        if let Some(rig) = self.infantry_rigs.get(canonical)
+            && let Some(frame) = rig.frame(canonical, action, stage, span, tick_30)
+        {
+            return Some((format!("{CAST_PREFIX}{canonical}"), frame));
+        }
+        self.resolve_infantry_pose_key_impl(unit, action, stage, span, old_clock, true)
+            .map(|key| (key, 0))
     }
 
     /// Socket coordinates are measured from each weapon limb's mesh origin.
@@ -5335,6 +6288,18 @@ impl World3DRenderer {
         stage: i32,
         span: i32,
         anim_frame: u32,
+    ) -> Option<String> {
+        self.resolve_infantry_pose_key_impl(upper_type_id, doing, stage, span, anim_frame, false)
+    }
+
+    fn resolve_infantry_pose_key_impl(
+        &mut self,
+        upper_type_id: &str,
+        doing: i32,
+        stage: i32,
+        span: i32,
+        anim_frame: u32,
+        async_stream: bool,
     ) -> Option<String> {
         if self.infantry_pose_sequences.is_none() {
             let mut map = HashMap::new();
@@ -5397,6 +6362,42 @@ impl World3DRenderer {
             format!("{prefix}{sep}{i:03}").to_ascii_uppercase()
         };
         let cand = key(prefix, idx);
+        if async_stream && !self.custom_vxls.contains_key(&cand) {
+            // If already baked in RAM, let custom_vxl_limbs_at_frame re-upload directly (<0.1 ms).
+            if self.baked_poses.get(&cand, self.frame_counter).is_some() {
+                return Some(cand);
+            }
+            let prefix_owned = prefix.clone();
+            let count_val = *count;
+            let idle_prefix_owned = seqs
+                .get(&(unit_alias.to_string(), "IDLE".to_string()))
+                .map(|(p, _)| p.clone());
+            // Offload cold disk read + voxel meshing to the background worker thread
+            // so even massive multi-soldier deaths never stall the main render thread!
+            self.request_overview_pose_async(&cand);
+            if let Some(resident) = infantry_pose::nearby_loaded(idx, count_val, |i| {
+                let candidate = key(&prefix_owned, i);
+                self.custom_vxls
+                    .get(&candidate)
+                    .is_some_and(Option::is_some)
+                    .then_some(candidate)
+            }) {
+                return Some(resident);
+            }
+            let fallback0 = key(&prefix_owned, 0);
+            if self.custom_vxls.get(&fallback0).is_some_and(Option::is_some) {
+                return Some(fallback0);
+            }
+            if let Some(ref ip) = idle_prefix_owned {
+                let idle0 = key(ip, 0);
+                if self.custom_vxls.get(&idle0).is_some_and(Option::is_some) {
+                    return Some(idle0);
+                }
+                // Brand-new infantry type: stream IDLE/000 first so it appears quickly.
+                self.request_overview_pose_async(&idle0);
+            }
+            return None;
+        }
         // Rate-limit new disk loads per render frame so switching to 3D or panning over
         // big infantry fights never freezes the main thread. Reuse cached frame 000 meantime.
         if !death && !self.custom_vxls.contains_key(&cand)
@@ -5495,11 +6496,21 @@ impl World3DRenderer {
         }
         // R/G are live visibility and exploration. B stores the distance
         // to the boundary, A is the exact playable cell mask.
-        let shape = (bounds, self.terrain_cache.as_ref().map_or(0, |cache| cache.frame_built));
+        // Key strictly on playable bounds & dimensions (NOT `terrain_cache.frame_built`!)
+        // so runtime craters/ore/bridges NEVER rebuild `outer_terrain` on the main thread.
+        let shape = (bounds, width, height);
         let stride = usize::from(width);
         let rows_usize = usize::from(height);
         let mut changed = self.fog_shape != Some(shape);
         let border_dirty = changed || (self.border_theater - theater).abs() > 0.01;
+        let info = [w as f32, h as f32, if vision.is_some() { 1.0 } else { -1.0 }, 0.0];
+        if !changed
+            && !border_dirty
+            && self.fog_cells.len() >= 4096
+            && self.frame_counter.saturating_sub(self.fog_last_update_frame) < 4
+        {
+            return info;
+        }
         if changed {
             self.fog_shape = Some(shape);
             self.fog_bytes.resize(stride * rows_usize * 4, 0);
@@ -5752,6 +6763,7 @@ impl World3DRenderer {
             );
         }
         if let Some((fog, viewer_id)) = vision {
+            self.fog_last_update_frame = self.frame_counter;
             for &(x, z) in &self.fog_cells {
                 let at = 4 * (usize::from(z) * stride + usize::from(x));
                 let gap = fog.is_cell_gap_covered(viewer_id, x, z);
@@ -5768,6 +6780,7 @@ impl World3DRenderer {
                 propagate_skirt_vision(&mut self.fog_bytes, stride);
             }
         } else if changed {
+            self.fog_last_update_frame = self.frame_counter;
             // Fog-of-war disabled: mark outward skirt cells fully visible so border blends cleanly
             for px in self.fog_bytes.chunks_exact_mut(4) {
                 if px[3] > 0 {
@@ -5776,7 +6789,6 @@ impl World3DRenderer {
                 }
             }
         }
-        let info = [w as f32, h as f32, if vision.is_some() { 1.0 } else { -1.0 }, 0.0];
         if !changed { return info; }
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
@@ -5862,6 +6874,31 @@ impl World3DRenderer {
         self.custom_glbs
             .get(&key)
             .and_then(|v| v.as_ref().map(|m| m.max_local_y))
+    }
+
+    /// Non-blocking variant of [`Self::custom_vxl_limbs_at_frame`] for live
+    /// gameplay frames: returns immediately when resident (or RAM-baked), and
+    /// otherwise queues disk I/O + voxel meshing onto `OverviewPoseWorker`
+    /// instead of stalling the main render thread.
+    pub fn custom_vxl_limbs_at_frame_async(
+        &mut self,
+        device: &wgpu::Device,
+        type_id: &str,
+        anim_frame: u32,
+    ) -> Option<(Vec<Mat4>, f32, u32)> {
+        let key = type_id.to_ascii_uppercase();
+        let is_pose_clip = key.starts_with("INFANTRY_POSES/");
+        if self.custom_vxls.contains_key(&key)
+            || (is_pose_clip && self.baked_poses.get(&key, self.frame_counter).is_some())
+        {
+            return self.custom_vxl_limbs_at_frame(device, &key, anim_frame);
+        }
+        if is_pose_clip {
+            self.request_overview_pose_async(&key);
+        } else {
+            self.request_static_vxl_async(&key);
+        }
+        None
     }
 
     /// Look up (and lazily build GPU meshes + frame-0 limb transforms for) an optional community 3D
@@ -6232,9 +7269,73 @@ impl World3DRenderer {
             self.clear_tile_center_uv = clear_mid;
             self.fog_shape = None;
         }
+        // Keep `outer_map_tint` synchronized with the map's baked `[Lighting]` tint so outer
+        // terrain matches playable terrain lighting/night darkness seamlessly. Refresh periodically
+        // instead of scanning 512 cells every single frame.
+        if let Some(l) = lighting
+            && (self.terrain_cache.is_none() || self.frame_counter % 30 == 0)
+        {
+            let mut sum = [0.0f64; 3];
+            let mut cnt = 0u64;
+            let step = (grid.cells.len() / 512).max(1);
+            for cell in grid.cells.iter().step_by(step) {
+                let t = l.terrain_tile_tint_at((cell.rx, cell.ry));
+                sum[0] += f64::from(t[0]);
+                sum[1] += f64::from(t[1]);
+                sum[2] += f64::from(t[2]);
+                cnt += 1;
+            }
+            if cnt > 0 {
+                self.outer_map_tint = [
+                    (sum[0] / cnt as f64) as f32,
+                    (sum[1] / cnt as f64) as f32,
+                    (sum[2] / cnt as f64) as f32,
+                ];
+            }
+        }
+        // Drain any completed asynchronous large-map terrain mesh rebuild first.
+        if let Some(worker) = &mut self.terrain_worker {
+            match worker.ready.try_recv() {
+                Ok(built_opt) => {
+                    worker.in_flight = false;
+                    if let Some(built) = built_opt
+                        && built.generation == self.terrain_generation
+                        && built.samples.len() == grid.cells.len()
+                    {
+                        let (vbuf, ibuf, index_count) =
+                            upload_terrain_mesh_buffers(device, &built.vertices, &built.indices);
+                        self.terrain_cache = Some(TerrainMeshCache {
+                            water: built.water,
+                            samples: built.samples,
+                            checks: 0,
+                            structural_dirty: false,
+                            cosmetic_dirty: false,
+                            frame_built: self.frame_counter,
+                            vbuf,
+                            ibuf,
+                            index_count,
+                        });
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.terrain_worker = None;
+                }
+            }
+        }
         // begin_3d_frame owns the pose clock. Prewarming may advance that
         // clock without inspecting terrain, so the scan has its own cursor.
         const INTERVAL: usize = 30;
+        // On full skirmish maps (~10k-65k cells), cosmetic-only updates (craters, scorches, tint shifts)
+        // debounce to 180-450 frames (~3-7.5s) and run off the main thread via `terrain_worker`,
+        // while structural updates (bridge collapse/repair, height/water changes) rebuild in 30 frames.
+        let cosmetic_cooldown: u64 = if grid.cells.len() >= 16_384 {
+            450
+        } else if grid.cells.len() >= 4096 {
+            180
+        } else {
+            INTERVAL as u64
+        };
         let sample = |cell: &crate::map::terrain::TerrainCell| TerrainSample::read(cell, live_terrain, lighting);
         if let Some(cache) = &mut self.terrain_cache
             && cache.samples.len() == grid.cells.len()
@@ -6243,11 +7344,70 @@ impl World3DRenderer {
             cache.checks += 1;
             let start = grid.cells.len() * part / INTERVAL;
             let end = grid.cells.len() * (part + 1) / INTERVAL;
-            if !cache.dirty {
-                cache.dirty = (start..end).any(|i| cache.samples[i] != sample(&grid.cells[i]));
+            if !cache.structural_dirty {
+                for i in start..end {
+                    let cur = sample(&grid.cells[i]);
+                    if !cache.samples[i].structural_eq(&cur) {
+                        cache.structural_dirty = true;
+                        break;
+                    }
+                    if !cache.cosmetic_dirty && !cache.samples[i].cosmetic_eq(&cur) {
+                        cache.cosmetic_dirty = true;
+                    }
+                }
             }
-            if !cache.dirty || cache.checks < INTERVAL as u64 {
+            let due_structural = cache.structural_dirty && cache.checks >= INTERVAL as u64;
+            let due_cosmetic = cache.cosmetic_dirty && cache.checks >= cosmetic_cooldown;
+            if !due_structural && !due_cosmetic {
                 return;
+            }
+            // For live-gameplay rebuilds on large maps (>= 4096 cells), pack a compact flat
+            // snapshot (~0.7 ms instead of deep-cloning ResolvedTerrainGrid) and build off-thread.
+            if grid.cells.len() >= 4096 {
+                if self.terrain_worker.is_none() {
+                    self.terrain_worker = TerrainMeshWorker::start();
+                }
+                if let Some(worker) = &mut self.terrain_worker {
+                    if !worker.in_flight {
+                        let tints = lighting.map(|l| {
+                            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+                            {
+                                grid.cells
+                                    .par_iter()
+                                    .map(|c| l.terrain_tile_tint_at((c.rx, c.ry)))
+                                    .collect::<Vec<_>>()
+                            }
+                            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+                            {
+                                grid.cells
+                                    .iter()
+                                    .map(|c| l.terrain_tile_tint_at((c.rx, c.ry)))
+                                    .collect::<Vec<_>>()
+                            }
+                        });
+                        let job = TerrainMeshJob {
+                            generation: self.terrain_generation,
+                            cells: grid.cells.clone(),
+                            bridge_middle_tiles: grid.bridge_middle_tiles.clone(),
+                            live_terrain: live_terrain.map(LiveTerrainSnap::from_grid),
+                            tints,
+                            atlas: tile_atlas.lookup_arc(),
+                        };
+                        match worker.requests.try_send(job) {
+                            Ok(()) => {
+                                worker.in_flight = true;
+                                cache.checks = 0;
+                                cache.structural_dirty = false;
+                                cache.cosmetic_dirty = false;
+                            }
+                            Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+                            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                                self.terrain_worker = None;
+                            }
+                        }
+                    }
+                    return;
+                }
             }
         }
         if let Some((vbuf, ibuf, index_count, water)) =
@@ -6257,7 +7417,8 @@ impl World3DRenderer {
                 water,
                 samples: grid.cells.iter().map(sample).collect(),
                 checks: 0,
-                dirty: false,
+                structural_dirty: false,
+                cosmetic_dirty: false,
                 frame_built: self.frame_counter,
                 vbuf,
                 ibuf,
@@ -6313,53 +7474,108 @@ impl World3DRenderer {
 
 
         // Sort/group voxel instances by mesh key and distance LOD, culling off-screen OBBs.
-        // Sort references, not 104-byte instances. Preserve equal-key order
-        // before gathering the one contiguous GPU upload.
+        // Parallelized across CPU cores via rayon on large battles (>= 256 draws).
         let vp = Mat4::from_cols_array_2d(&camera.view_proj);
         let focal_pixels = vp.row(1).truncate().length() * vh as f32 * 0.5;
-        let mut sorted_voxels: Vec<(VoxelMeshKey, u8, &VoxelInstanceGpu)> = voxel_draws
-            .iter()
-            .filter_map(|(k, inst)| {
-                let mesh = self.voxel_meshes.get(k).and_then(|m| m.as_ref())?;
-                if !frustum.intersects_local_aabb(&inst.model, mesh.local_bounds) {
-                    return None;
-                }
-                let lod_level = if mesh.lod1.is_some() {
-                    let lc = Vec3::new(
-                        (mesh.local_bounds.0[0] + mesh.local_bounds.1[0]) * 0.5,
-                        (mesh.local_bounds.0[1] + mesh.local_bounds.1[1]) * 0.5,
-                        (mesh.local_bounds.0[2] + mesh.local_bounds.1[2]) * 0.5,
-                    );
-                    let model = Mat4::from_cols_array_2d(&inst.model);
-                    let world_c = model.transform_point3(lc);
-                    let depth = (vp * world_c.extend(1.0)).w;
-                    if mesh.tree_far.is_some() {
-                        let extent = Vec3::from_array(mesh.local_bounds.1) - Vec3::from_array(mesh.local_bounds.0);
-                        let span = (model.x_axis.truncate().length() * extent.x)
-                            .max(model.y_axis.truncate().length() * extent.y)
-                            .max(model.z_axis.truncate().length() * extent.z);
-                        tree_lod(span * focal_pixels / depth.max(0.01))
-                    } else {
-                        u8::from(depth > 15.0)
-                    }
+        let voxel_meshes = &self.voxel_meshes;
+        fn cull_voxel_entry<'a>(
+            voxel_meshes: &HashMap<VoxelMeshKey, Option<GpuVoxelMesh>>,
+            frustum: &Frustum3D,
+            vp: Mat4,
+            focal_pixels: f32,
+            entry: &'a (VoxelMeshKey, VoxelInstanceGpu),
+        ) -> Option<(VoxelMeshKey, u8, &'a VoxelInstanceGpu)> {
+            let (k, inst) = entry;
+            let mesh = voxel_meshes.get(k).and_then(|m| m.as_ref())?;
+            if !frustum.intersects_local_aabb(&inst.model, mesh.local_bounds) {
+                return None;
+            }
+            let lod_level = if mesh.lod1.is_some() {
+                let lc = Vec3::new(
+                    (mesh.local_bounds.0[0] + mesh.local_bounds.1[0]) * 0.5,
+                    (mesh.local_bounds.0[1] + mesh.local_bounds.1[1]) * 0.5,
+                    (mesh.local_bounds.0[2] + mesh.local_bounds.1[2]) * 0.5,
+                );
+                let model = Mat4::from_cols_array_2d(&inst.model);
+                let world_c = model.transform_point3(lc);
+                let depth = (vp * world_c.extend(1.0)).w;
+                if mesh.tree_far.is_some() {
+                    let extent = Vec3::from_array(mesh.local_bounds.1)
+                        - Vec3::from_array(mesh.local_bounds.0);
+                    let span = (model.x_axis.truncate().length() * extent.x)
+                        .max(model.y_axis.truncate().length() * extent.y)
+                        .max(model.z_axis.truncate().length() * extent.z);
+                    tree_lod(span * focal_pixels / depth.max(0.01))
                 } else {
-                    0
-                };
-                Some((*k, lod_level, inst))
-            })
-            .collect();
-        sorted_voxels.sort_by_key(|(k, lod_level, _)| {
-            (
-                k.type_id_hash,
-                k.part_tag,
-                k.turret_index,
-                k.limb_idx,
-                *lod_level,
-            )
-        });
+                    u8::from(depth > 15.0)
+                }
+            } else {
+                0
+            };
+            Some((*k, lod_level, inst))
+        }
+        let mut sorted_voxels: Vec<(VoxelMeshKey, u8, &VoxelInstanceGpu)> = {
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            {
+                if voxel_draws.len() >= 256 {
+                    let mut v: Vec<_> = voxel_draws
+                        .par_iter()
+                        .filter_map(|e| {
+                            cull_voxel_entry(voxel_meshes, &frustum, vp, focal_pixels, e)
+                        })
+                        .collect();
+                    v.par_sort_unstable_by_key(|(k, lod_level, _)| {
+                        (
+                            k.type_id_hash,
+                            k.part_tag,
+                            k.turret_index,
+                            k.limb_idx,
+                            *lod_level,
+                        )
+                    });
+                    v
+                } else {
+                    let mut v: Vec<_> = voxel_draws
+                        .iter()
+                        .filter_map(|e| {
+                            cull_voxel_entry(voxel_meshes, &frustum, vp, focal_pixels, e)
+                        })
+                        .collect();
+                    v.sort_by_key(|(k, lod_level, _)| {
+                        (
+                            k.type_id_hash,
+                            k.part_tag,
+                            k.turret_index,
+                            k.limb_idx,
+                            *lod_level,
+                        )
+                    });
+                    v
+                }
+            }
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            {
+                let mut v: Vec<_> = voxel_draws
+                    .iter()
+                    .filter_map(|e| {
+                        cull_voxel_entry(voxel_meshes, &frustum, vp, focal_pixels, e)
+                    })
+                    .collect();
+                v.sort_by_key(|(k, lod_level, _)| {
+                    (
+                        k.type_id_hash,
+                        k.part_tag,
+                        k.turret_index,
+                        k.limb_idx,
+                        *lod_level,
+                    )
+                });
+                v
+            }
+        };
         let mut voxel_raw: Vec<VoxelInstanceGpu> = Vec::with_capacity(sorted_voxels.len());
         let mut voxel_runs: Vec<(VoxelMeshKey, u8, u32, u32)> = Vec::new();
-        for (key, lod_level, inst) in sorted_voxels {
+        for (key, lod_level, inst) in sorted_voxels.drain(..) {
             let idx = voxel_raw.len() as u32;
             voxel_raw.push(*inst);
             if let Some(last) = voxel_runs
@@ -6373,19 +7589,50 @@ impl World3DRenderer {
         }
 
         // Group textured GLB mesh instances by type_id key, culling off-screen OBBs.
-        let mut sorted_meshes: Vec<(&str, &MeshInstanceGpu)> = mesh_draws
-            .iter()
-            .filter_map(|(k, inst)| {
-                let mesh = self.custom_glbs.get(k.as_str()).and_then(|m| m.as_ref())?;
-                frustum
-                    .intersects_local_aabb(&inst.model, mesh.local_bounds)
-                    .then_some((k.as_str(), inst))
-            })
-            .collect();
-        sorted_meshes.sort_by(|a, b| a.0.cmp(b.0));
+        let custom_glbs = &self.custom_glbs;
+        fn cull_mesh_entry<'a>(
+            custom_glbs: &HashMap<String, Option<GpuTexturedMesh>>,
+            frustum: &Frustum3D,
+            entry: &'a (String, MeshInstanceGpu),
+        ) -> Option<(&'a str, &'a MeshInstanceGpu)> {
+            let (k, inst) = entry;
+            let mesh = custom_glbs.get(k.as_str()).and_then(|m| m.as_ref())?;
+            frustum
+                .intersects_local_aabb(&inst.model, mesh.local_bounds)
+                .then_some((k.as_str(), inst))
+        }
+        let mut sorted_meshes: Vec<(&str, &MeshInstanceGpu)> = {
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            {
+                if mesh_draws.len() >= 128 {
+                    let mut v: Vec<_> = mesh_draws
+                        .par_iter()
+                        .filter_map(|e| cull_mesh_entry(custom_glbs, &frustum, e))
+                        .collect();
+                    v.par_sort_unstable_by(|a, b| a.0.cmp(b.0));
+                    v
+                } else {
+                    let mut v: Vec<_> = mesh_draws
+                        .iter()
+                        .filter_map(|e| cull_mesh_entry(custom_glbs, &frustum, e))
+                        .collect();
+                    v.sort_by(|a, b| a.0.cmp(b.0));
+                    v
+                }
+            }
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            {
+                let mut v: Vec<_> = mesh_draws
+                    .iter()
+                    .filter_map(|e| cull_mesh_entry(custom_glbs, &frustum, e))
+                    .collect();
+                v.sort_by(|a, b| a.0.cmp(b.0));
+                v
+            }
+        };
         let mut mesh_raw: Vec<MeshInstanceGpu> = Vec::with_capacity(sorted_meshes.len());
         let mut mesh_runs: Vec<(&str, u32, u32)> = Vec::new();
-        for (key, inst) in sorted_meshes {
+        for (key, inst) in sorted_meshes.drain(..) {
             let idx = mesh_raw.len() as u32;
             mesh_raw.push(*inst);
             if let Some(last) = mesh_runs.last_mut().filter(|r| r.0 == key) {
@@ -6499,7 +7746,16 @@ impl World3DRenderer {
         let sun = Vec3::new(camera.sun_dir[0], camera.sun_dir[1], camera.sun_dir[2]);
         let matrix = sun_projection(sun, shadow_focus.0, shadow_focus.1, self.shadows.size);
         let sun_frustum = Frustum3D::from_view_proj(matrix);
-        let light = Camera3DUniform { view_proj: matrix.to_cols_array_2d(), ..*camera };
+        let light = Camera3DUniform {
+            view_proj: matrix.to_cols_array_2d(),
+            params: [
+                self.outer_map_tint[0],
+                self.outer_map_tint[1],
+                self.outer_map_tint[2],
+                1.0,
+            ],
+            ..*camera
+        };
         queue.write_buffer(&self.shadows.camera, 0, bytemuck::bytes_of(&light));
         if tile_atlas.is_some()
             && self.terrain_cache.is_some()
@@ -6604,7 +7860,7 @@ impl World3DRenderer {
             // 0.5. Seamless 3D Procedural Outer-Map Horizon Hills/Mountains (reflected in ocean/lakes!)
             if let (Some(outer), Some(atlas)) = (&self.outer_terrain, tile_atlas) {
                 if outer.index_count > 0 {
-                    pass.set_pipeline(&self.sdr.terrain);
+                    pass.set_pipeline(&self.sdr.outer_terrain);
                     pass.set_bind_group(2, &self.shadows.reflect_receiver, &[]);
                     pass.set_bind_group(0, &self.reflection.group, &[]);
                     pass.set_bind_group(1, &atlas.texture.bind_group, &[]);
@@ -6703,10 +7959,16 @@ impl World3DRenderer {
                     let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: Some("world_3d_soft_fx_depth_bg"),
                         layout: &self.soft_fx_depth_bgl,
-                        entries: &[wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(fx_dv),
-                        }],
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(fx_dv),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::Sampler(&self.soft_fx_depth_sampler),
+                            },
+                        ],
                     });
                     self.soft_fx_depth_bg = Some((dims, bg));
                 }
@@ -6768,7 +8030,7 @@ impl World3DRenderer {
         // terrain so the 3-cell feathered playable border alpha-blends seamlessly over matching 3D land/sea!)
         if let (Some(outer), Some(atlas)) = (&self.outer_terrain, tile_atlas) {
             if outer.index_count > 0 {
-                pass.set_pipeline(&pipes.terrain);
+                pass.set_pipeline(&pipes.outer_terrain);
                 pass.set_bind_group(2, &self.shadows.receiver, &[]);
                 pass.set_bind_group(0, &self.cam_bind_group, &[]);
                 pass.set_bind_group(1, &atlas.texture.bind_group, &[]);
@@ -7109,6 +8371,7 @@ impl World3DRenderer {
                 camera.sky_params[3],
                 self.first_person_lens,
                 self.mc_shaderpacks.active(),
+                self.mc_shaderpacks.user_lighting(),
             );
         }
 
@@ -7557,16 +8820,21 @@ impl RockFace {
 // For a reverse view, where the isometric art has no painted rear wall,
 // reuse a complete face from a rock tile in the current theater.
 fn map_rock_face(
-    grid: &TerrainGrid, live: Option<&ResolvedTerrainGrid>, atlas: &TileAtlas,
+    cells: &[crate::map::terrain::TerrainCell],
+    live: Option<&LiveTerrainSnap>,
+    atlas: &crate::render::tile_atlas::TileAtlasLookup,
 ) -> Option<RockFace> {
     let rt = live?;
-    for cell in &grid.cells {
+    for cell in cells {
         let Some(c) = rt.cell(cell.rx, cell.ry) else { continue };
         if c.slope_type != 0 || c.land_type != crate::rules::terrain_rules::LandType::Rock as u8 {
             continue;
         }
-        let (tile_id, sub_tile) = rt.presentation_tile(c);
-        let key = TileKey { tile_id, sub_tile, variant: rt.tactical_draw_variant(cell.rx, cell.ry).unwrap_or(c.variant) };
+        let key = TileKey {
+            tile_id: c.pres_tile_id,
+            sub_tile: c.pres_sub_tile,
+            variant: c.draw_variant,
+        };
         let Some(profile) = atlas.relief(key) else { continue };
         for start in [0, 30] {
             let height = *profile[start..start+30].iter().min()?;
@@ -7642,10 +8910,13 @@ struct CliffCornerMap {
 }
 
 impl CliffCornerMap {
-    fn build(grid: &TerrainGrid, live_terrain: Option<&ResolvedTerrainGrid>) -> Self {
+    fn build(
+        cells: &[crate::map::terrain::TerrainCell],
+        live_terrain: Option<&LiveTerrainSnap>,
+    ) -> Self {
         let mut max_x = 0usize;
         let mut max_z = 0usize;
-        for c in &grid.cells {
+        for c in cells {
             max_x = max_x.max(usize::from(c.rx));
             max_z = max_z.max(usize::from(c.ry));
         }
@@ -7657,11 +8928,11 @@ impl CliffCornerMap {
         let mut cell_y = vec![f32::NAN; cell_w * cell_h];
         let mut cell_rigid = vec![false; cell_w * cell_h];
         use crate::rules::terrain_rules::LandType;
-        for cell in &grid.cells {
+        for cell in cells {
             let live = live_terrain.and_then(|rt| rt.cell(cell.rx, cell.ry));
             let (lvl, slope, rigid) = if let Some(c) = live {
-                let is_bridge = c.high_bridge_deck_level().is_some()
-                    || (c.bridge_facts.raw_flags
+                let is_bridge = c.has_high_bridge_deck
+                    || (c.bridge_raw_flags
                         & (crate::map::bridge_facts::BRIDGE_FLAG_STRUCTURAL
                             | crate::map::bridge_facts::BRIDGE_FLAG_TRANSITION
                             | crate::map::bridge_facts::BRIDGE_FLAG_DESTROYED_OR_RAMP))
@@ -8113,6 +9384,24 @@ fn terrain_cell_uv_coords(
     (corner_uvs, mid_uv, fallback_uvs)
 }
 
+fn upload_terrain_mesh_buffers(
+    device: &wgpu::Device,
+    vertices: &[TerrainVertex],
+    indices: &[u32],
+) -> (wgpu::Buffer, wgpu::Buffer, u32) {
+    let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("world_3d_terrain_vbuf"),
+        contents: bytemuck::cast_slice(vertices),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("world_3d_terrain_ibuf"),
+        contents: bytemuck::cast_slice(indices),
+        usage: wgpu::BufferUsages::INDEX,
+    });
+    (vbuf, ibuf, indices.len() as u32)
+}
+
 fn build_terrain_mesh_buffers(
     device: &wgpu::Device,
     grid: &TerrainGrid,
@@ -8120,9 +9409,34 @@ fn build_terrain_mesh_buffers(
     lighting: Option<&CellLightGrid>,
     tile_atlas: &TileAtlas,
 ) -> Option<(wgpu::Buffer, wgpu::Buffer, u32, WaterField)> {
-    let water = WaterField::new(live_terrain, grid);
-    let mut vertices: Vec<TerrainVertex> = Vec::with_capacity(grid.cells.len() * 6);
-    let mut indices: Vec<u32> = Vec::with_capacity(grid.cells.len() * 10);
+    let tints = lighting.map(|l| {
+        grid.cells
+            .iter()
+            .map(|c| l.terrain_tile_tint_at((c.rx, c.ry)))
+            .collect::<Vec<_>>()
+    });
+    let live_snap = live_terrain.map(LiveTerrainSnap::from_grid);
+    let (vertices, indices, water) = build_terrain_mesh_cpu(
+        &grid.cells,
+        grid.bridge_middle_tiles.as_ref(),
+        live_snap.as_ref(),
+        tints.as_deref(),
+        tile_atlas.lookup(),
+    )?;
+    let (vbuf, ibuf, index_count) = upload_terrain_mesh_buffers(device, &vertices, &indices);
+    Some((vbuf, ibuf, index_count, water))
+}
+
+fn build_terrain_mesh_cpu(
+    cells: &[crate::map::terrain::TerrainCell],
+    bridge_middle_tiles: Option<&crate::map::theater::BridgeMiddleTiles>,
+    live_terrain: Option<&LiveTerrainSnap>,
+    cell_tints: Option<&[[f32; 3]]>,
+    tile_atlas: &crate::render::tile_atlas::TileAtlasLookup,
+) -> Option<(Vec<TerrainVertex>, Vec<u32>, WaterField)> {
+    let water = WaterField::new_from_cells(live_terrain, cells, bridge_middle_tiles);
+    let mut vertices: Vec<TerrainVertex> = Vec::with_capacity(cells.len() * 6);
+    let mut indices: Vec<u32> = Vec::with_capacity(cells.len() * 10);
 
     let (clear_fallback_uvs, clear_fallback_mid) = tile_atlas
         .get_uv(TileKey {
@@ -8131,18 +9445,31 @@ fn build_terrain_mesh_buffers(
             variant: 0,
         })
         .map_or(([[0.0, 0.0]; 4], [0.0, 0.0]), |u| clear_tile_diamond_uvs(&u));
+    let clear_variant_uvs: [([[f32; 2]; 4], [f32; 2]); 16] = std::array::from_fn(|v| {
+        tile_atlas
+            .get_uv(TileKey {
+                tile_id: 0,
+                sub_tile: 0,
+                variant: v as u8,
+            })
+            .map_or((clear_fallback_uvs, clear_fallback_mid), |cu| {
+                clear_tile_diamond_uvs(&cu)
+            })
+    });
 
-    let reverse = map_rock_face(grid, live_terrain, tile_atlas);
-    let cliff_corners = CliffCornerMap::build(grid, live_terrain);
-    for cell in &grid.cells {
+    let reverse = map_rock_face(cells, live_terrain, tile_atlas);
+    let cliff_corners = CliffCornerMap::build(cells, live_terrain);
+    for (cell_idx, cell) in cells.iter().enumerate() {
         let live = live_terrain.and_then(|rt| rt.cell(cell.rx, cell.ry));
-        let (tile_id, sub_tile, variant, level, slope_type) = match (live_terrain, live) {
-            (Some(rt), Some(c)) => {
-                let (pt_id, pt_sub) = rt.presentation_tile(c);
-                let pt_var = rt.tactical_draw_variant(cell.rx, cell.ry).unwrap_or(c.variant);
-                (pt_id, pt_sub, pt_var, f32::from(c.level as i8), c.slope_type)
-            }
-            _ => (
+        let (tile_id, sub_tile, variant, level, slope_type) = match live {
+            Some(c) => (
+                c.pres_tile_id,
+                c.pres_sub_tile,
+                c.draw_variant,
+                f32::from(c.level as i8),
+                c.slope_type,
+            ),
+            None => (
                 cell.tile_id,
                 cell.sub_tile,
                 cell.variant,
@@ -8161,7 +9488,9 @@ fn build_terrain_mesh_buffers(
             continue;
         };
 
-        let tint = lighting.map_or(cell.tint, |l| l.terrain_tile_tint_at((cell.rx, cell.ry)));
+        let tint = cell_tints
+            .and_then(|t| t.get(cell_idx).copied())
+            .unwrap_or(cell.tint);
         let corners = cell_corners_world_y(level, slope_type);
         let x0 = f32::from(cell.rx);
         let x1 = x0 + 1.0;
@@ -8179,15 +9508,19 @@ fn build_terrain_mesh_buffers(
         }
         let n_arr = [n.x, n.y, n.z];
 
-        let (mut cell_clear_uvs, mut cell_clear_mid) = tile_atlas
-            .get_uv(TileKey {
-                tile_id: 0,
-                sub_tile: 0,
-                variant,
-            })
-            .map_or((clear_fallback_uvs, clear_fallback_mid), |cu| {
-                clear_tile_diamond_uvs(&cu)
-            });
+        let (mut cell_clear_uvs, mut cell_clear_mid) = if usize::from(variant) < clear_variant_uvs.len() {
+            clear_variant_uvs[usize::from(variant)]
+        } else {
+            tile_atlas
+                .get_uv(TileKey {
+                    tile_id: 0,
+                    sub_tile: 0,
+                    variant,
+                })
+                .map_or((clear_fallback_uvs, clear_fallback_mid), |cu| {
+                    clear_tile_diamond_uvs(&cu)
+                })
+        };
         use crate::rules::terrain_rules::LandType;
         if slope_type != 0
             && live.is_some_and(|c| c.land_type == LandType::Road as u8)
@@ -8218,10 +9551,9 @@ fn build_terrain_mesh_buffers(
                 else {
                     continue;
                 };
-                let (tile_id, sub_tile) = terrain.presentation_tile(road);
-                let variant = terrain
-                    .tactical_draw_variant(road.rx, road.ry)
-                    .unwrap_or(road.variant);
+                let tile_id = road.pres_tile_id;
+                let sub_tile = road.pres_sub_tile;
+                let variant = road.draw_variant;
                 if let Some(road_uv) = tile_atlas
                     .get_uv(TileKey {
                         tile_id,
@@ -8245,9 +9577,9 @@ fn build_terrain_mesh_buffers(
             terrain_cell_uv_coords(&uv, slope_type, cell_clear_uvs);
 
         let wet = water.corners(cell.rx, cell.ry, live);
-        let is_bridge_like_cell = |c: &crate::map::resolved_terrain::ResolvedTerrainCell| -> bool {
-            c.high_bridge_deck_level().is_some()
-                || (c.bridge_facts.raw_flags
+        let is_bridge_like_cell = |c: &LiveCellSnap| -> bool {
+            c.has_high_bridge_deck
+                || (c.bridge_raw_flags
                     & (crate::map::bridge_facts::BRIDGE_FLAG_STRUCTURAL
                         | crate::map::bridge_facts::BRIDGE_FLAG_TRANSITION
                         | crate::map::bridge_facts::BRIDGE_FLAG_DESTROYED_OR_RAMP))
@@ -8323,7 +9655,7 @@ fn build_terrain_mesh_buffers(
                                 nc.level == c.level
                                     && nc.slope_type == 0
                                     && !nc.has_bridge_deck
-                                    && !nc.bridge_facts.has_structural_bridge()
+                                    && !nc.has_structural_bridge
                                     && nc.land_type != LandType::Road as u8
                                     && nc.land_type != LandType::Railroad as u8
                                     && nc.land_type != LandType::Water as u8
@@ -8643,26 +9975,16 @@ fn build_terrain_mesh_buffers(
     if indices.is_empty() {
         return None;
     }
-    let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("world_3d_terrain_vbuf"),
-        contents: bytemuck::cast_slice(&vertices),
-        usage: wgpu::BufferUsages::VERTEX,
-    });
-    let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("world_3d_terrain_ibuf"),
-        contents: bytemuck::cast_slice(&indices),
-        usage: wgpu::BufferUsages::INDEX,
-    });
-    Some((vbuf, ibuf, indices.len() as u32, water))
+    Some((vertices, indices, water))
 }
 
 // A second tier for evicted VXL poses. Cache the greedy mesher's integer
 // rectangles, not the much larger voxel grid or expanded GPU streams.
 // Each axis has at most 255 cells (VXL dimensions are bytes). Endpoints
 // include 255. Re-expansion uses the same winding, scales and normal table.
-const POSE_RAM_LIMIT: usize = 192 * 1024 * 1024;
+const POSE_RAM_LIMIT: usize = 384 * 1024 * 1024;
 #[cfg(not(target_arch = "wasm32"))]
-const CLOSE_RAM_LIMIT: usize = 64 * 1024 * 1024;
+const CLOSE_RAM_LIMIT: usize = 128 * 1024 * 1024;
 
 // Sparse mesh-baked actors retain facial detail at eye level.
 fn overview_pose_limit(key: &str) -> usize {
@@ -10320,6 +11642,41 @@ fn load_custom_glb_from_disk(
         Some(out)
     };
 
+    let read_color_rgba = |acc_idx: usize| -> Option<Vec<[f32; 4]>> {
+        let acc = accessors.get(acc_idx)?;
+        let vec_len: usize = match acc.get("type")?.as_str()? {
+            "VEC3" => 3,
+            "VEC4" => 4,
+            _ => return None,
+        };
+        let (raw, count, stride, comp) = view_bytes(acc_idx)?;
+        let elem_sz = match comp {
+            5126 => 4, // FLOAT
+            5123 => 2, // UNSIGNED_SHORT (normalized)
+            5121 => 1, // UNSIGNED_BYTE (normalized)
+            _ => return None,
+        };
+        let step = stride.max(vec_len * elem_sz);
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let off = i * step;
+            if off + vec_len * elem_sz > raw.len() {
+                return None;
+            }
+            let mut rgba = [1.0f32; 4];
+            for ch in 0..vec_len {
+                let c_off = off + ch * elem_sz;
+                rgba[ch] = match comp {
+                    5126 => f32::from_le_bytes(raw[c_off..c_off + 4].try_into().ok()?),
+                    5123 => u16::from_le_bytes(raw[c_off..c_off + 2].try_into().ok()?) as f32 / 65535.0,
+                    _ => raw[c_off] as f32 / 255.0,
+                };
+            }
+            out.push(rgba);
+        }
+        Some(out)
+    };
+
     let mut primitives: Vec<GpuMeshPrimitive> = Vec::new();
     let mut max_local_y: f32 = 0.25;
     let mut bounds_min = [f32::INFINITY; 3];
@@ -10346,6 +11703,10 @@ fn load_custom_glb_from_disk(
                 .and_then(|v| v.as_u64())
                 .and_then(|idx| read_vec2_f32(idx as usize))
                 .unwrap_or_else(|| vec![[0.0, 0.0]; positions.len()]);
+            let colors = attrs
+                .get("COLOR_0")
+                .and_then(|v| v.as_u64())
+                .and_then(|idx| read_color_rgba(idx as usize));
 
             let tex_bv_idx = prim
                 .get("material")
@@ -10388,7 +11749,11 @@ fn load_custom_glb_from_disk(
                 }
                 let normal = normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
                 let uv = uvs.get(i).copied().unwrap_or([0.0, 0.0]);
-                verts.push(MeshVertex { pos, normal, uv });
+                let color = colors
+                    .as_ref()
+                    .and_then(|cs| cs.get(i).copied())
+                    .unwrap_or([1.0, 1.0, 1.0, 1.0]);
+                verts.push(MeshVertex { pos, normal, uv, color });
             }
 
             let mut indices = Vec::new();
@@ -10738,6 +12103,7 @@ fn voxelize_grip(parts: &mut [GripPart]) -> Option<()> {
                 pos: (origin + Vec3::from_array(v.pos)).to_array(),
                 normal,
                 uv: [0.5; 2],
+                color: [1.0, 1.0, 1.0, 1.0],
             });
         }
         part.indices
@@ -10993,6 +12359,7 @@ fn load_viewmodel_glb_from_disk(
                         pos: (p + radial * (sleeve - 1.0)).to_array(),
                         normal: normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]),
                         uv: uvs.get(i).copied().unwrap_or([0.0, 0.0]),
+                        color: [1.0, 1.0, 1.0, 1.0],
                     });
                 }
                 let mut indices = Vec::new();
@@ -11251,6 +12618,68 @@ mod tests {
     use crate::assets::vxl_file::VxlLimb;
 
     #[test]
+    fn vram_budget_selects_high_tier_for_8gb_plus_gpus() {
+        assert_eq!(
+            VramBudget::for_adapter_name("NVIDIA GeForce RTX 3090"),
+            VramBudget::HIGH
+        );
+        assert_eq!(
+            VramBudget::for_adapter_name("AMD Radeon RX 7900 XTX"),
+            VramBudget::HIGH
+        );
+        assert_eq!(
+            VramBudget::for_adapter_name("NVIDIA GeForce RTX 3050 Laptop GPU"),
+            VramBudget::LOW
+        );
+        assert_eq!(
+            VramBudget::for_adapter_name("Intel(R) UHD Graphics 630"),
+            VramBudget::ULTRA_LOW
+        );
+        assert_eq!(
+            VramBudget::for_adapter_name("Generic Unknown Adapter"),
+            VramBudget::STANDARD
+        );
+    }
+
+    #[test]
+    fn terrain_sample_separates_structural_and_quantized_cosmetic_changes() {
+        let base_cell = crate::map::terrain::TerrainCell {
+            screen_x: 0.0,
+            screen_y: 0.0,
+            rx: 10,
+            ry: 12,
+            tile_id: 1,
+            sub_tile: 0,
+            variant: 0,
+            z: 2,
+            tint: [1.0, 1.0, 1.0],
+            radar_left: [0, 0, 0],
+            radar_right: [0, 0, 0],
+        };
+        let s0 = TerrainSample::read(&base_cell, None, None);
+
+        // Sub-percent lighting jitter must not invalidate cosmetic state.
+        let mut jitter = base_cell.clone();
+        jitter.tint[0] = 0.996;
+        let s_jitter = TerrainSample::read(&jitter, None, None);
+        assert!(s0.structural_eq(&s_jitter));
+        assert!(s0.cosmetic_eq(&s_jitter));
+
+        // Real tint change marks cosmetic dirty while keeping structural clean.
+        let mut tinted = base_cell.clone();
+        tinted.tint[0] = 0.8;
+        let s_tinted = TerrainSample::read(&tinted, None, None);
+        assert!(s0.structural_eq(&s_tinted));
+        assert!(!s0.cosmetic_eq(&s_tinted));
+
+        // Elevation change marks structural dirty.
+        let mut raised = base_cell.clone();
+        raised.z = 4;
+        let s_raised = TerrainSample::read(&raised, None, None);
+        assert!(!s0.structural_eq(&s_raised));
+    }
+
+    #[test]
     fn articulated_clips_keep_endpoints_and_share_engineer_poses() {
         let rig = InfantryRig {
             height: 25.5,
@@ -11306,7 +12735,7 @@ mod tests {
     fn grip_keeps_the_team_patch_and_emits_flat_voxel_faces() {
         let plate = |x: f32, team: bool| GripPart {
             vertices: [[x, 0., 0.], [x + 0.028, 0., 0.012], [x, 0.048, 0.012]]
-                .map(|pos| MeshVertex { pos, normal: [0.; 3], uv: [0.; 2] }).to_vec(),
+                .map(|pos| MeshVertex { pos, normal: [0.; 3], uv: [0.; 2], color: [1.0; 4] }).to_vec(),
             indices: vec![0, 1, 2],
             team,
         };
@@ -12738,6 +14167,209 @@ mod tests {
         eprintln!(
             "[GPU Soak PASS] {total_frames} frames in {elapsed:.2}s (avg {avg_fps:.1} FPS, p50={p50:.2}ms, p95={p95:.2}ms, max={max_ms:.2}ms) — 0 Validation, 0 Internal, 0 OOM errors!"
         );
+    }
+
+    /// Visual showcase probe for the 8 warhead-scaled 3D volumetric explosion & combat VFX effects.
+    #[test]
+    #[ignore = "requires a GPU"]
+    fn warhead_vfx_3d_showcase_probe() {
+        use crate::render::mc_shaderpack::{McTimePhase, McWeatherKind};
+        use crate::render::terrain_draw_gpu_tests::Gpu;
+        use crate::render::world_3d_fx::{Vfx3dState, WarheadBlastProfile, WarheadVfxKind};
+        use crate::rules::terrain_rules::LandType;
+
+        let out_dir = std::path::PathBuf::from(
+            std::env::var_os("VFX_OUT_DIR")
+                .unwrap_or_else(|| "C:\\Users\\xcjk\\.gemini\\antigravity\\brain\\59ba6ded-c884-4581-a703-cd822f1e4aac\\vfx_3d_showcase".into()),
+        );
+        let _ = std::fs::create_dir_all(&out_dir);
+        let gpu = Gpu::new();
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let batch = BatchRenderer::new_with_device(device, queue, fmt);
+        let mut renderer = World3DRenderer::new(device, fmt, &batch);
+        renderer.set_custom_assets_root(Some(std::path::PathBuf::from("F:\\Vera20k3DAssets")));
+        // Select built-in RedShift DIY classic-water pack (`builtin_diy_classic`)
+        let diy_idx = renderer
+            .mc_shaderpacks()
+            .iter()
+            .position(|p| p.id == "builtin_diy_classic")
+            .unwrap_or(1);
+        renderer.select_mc_shaderpack(diy_idx);
+        renderer.mc_env_mut().set_phase(McTimePhase::Day);
+        renderer.mc_env_mut().weather = McWeatherKind::Clear;
+
+        let w: u32 = 960;
+        let h: u32 = 540;
+        let color = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("vfx_showcase_color"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let depth = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("vfx_showcase_depth"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let mk_tile = |rgb: [u8; 4]| crate::map::theater::TileImage {
+            width: 60, height: 30, offset_x: 0, offset_y: 0,
+            rgba: rgb.repeat(1800), depth: vec![0; 1800],
+        };
+        let atlas = crate::render::tile_atlas::build_atlas(
+            device, queue, &batch,
+            &HashMap::from([
+                (TileKey { tile_id: 0, sub_tile: 0, variant: 0 }, mk_tile([98, 122, 74, 255])),
+                (TileKey { tile_id: 1, sub_tile: 0, variant: 0 }, mk_tile([42, 72, 108, 255])),
+            ]),
+        );
+        let map_n: u16 = 48;
+        let make_scene = |is_water: bool| {
+            let terrain = crate::map::resolved_terrain::test_grid(map_n, map_n, |x, z| {
+                let mut c = crate::map::resolved_terrain::test_flat_cell(x, z);
+                if is_water {
+                    c.final_tile_index = 1;
+                    c.land_type = LandType::Water as u8;
+                } else {
+                    c.final_tile_index = 0;
+                    c.land_type = LandType::Clear as u8;
+                }
+                c
+            });
+            let grid = TerrainGrid {
+                cells: (0..map_n).flat_map(|x| (0..map_n).map(move |z| crate::map::terrain::TerrainCell {
+                    screen_x: 0., screen_y: 0.,
+                    tile_id: if is_water { 1 } else { 0 }, sub_tile: 0,
+                    z: 0, rx: x, ry: z, variant: 0, tint: [1.; 3],
+                    radar_left: [0; 3], radar_right: [0; 3],
+                })).collect(),
+                world_width: 2880., world_height: 1440., origin_x: 0., origin_y: 0.,
+                bridge_middle_tiles: None, deformation_tiles: vec![],
+            };
+            (terrain, grid)
+        };
+        let cases: &[(&str, WarheadVfxKind, WarheadBlastProfile, bool, f32, Vec3, Vec3)] = &[
+            ("01_small_arms_hit", WarheadVfxKind::SmallArmsHit, WarheadBlastProfile::from_warhead(35, 0.4), false, 0.08, Vec3::new(24.0, 1.35, 26.6), Vec3::new(24.0, 0.26, 24.0)),
+            ("02_tank_hit_ap", WarheadVfxKind::TankHit, WarheadBlastProfile::from_warhead(120, 0.8), false, 0.14, Vec3::new(24.0, 1.85, 27.6), Vec3::new(24.0, 0.48, 24.0)),
+            ("03_ground_explosion_medium", WarheadVfxKind::GroundExplosion, WarheadBlastProfile::from_warhead(160, 1.8), false, 0.36, Vec3::new(24.0, 4.1, 32.0), Vec3::new(24.0, 0.9, 24.0)),
+            ("04_ground_explosion_heavy", WarheadVfxKind::GroundExplosion, WarheadBlastProfile::from_warhead(280, 3.0), false, 0.50, Vec3::new(24.0, 5.4, 34.8), Vec3::new(24.0, 1.4, 24.0)),
+            ("05_water_splash_heavy", WarheadVfxKind::WaterSplash, WarheadBlastProfile::from_warhead(180, 2.0), true, 0.46, Vec3::new(24.0, 4.0, 32.5), Vec3::new(24.0, 1.1, 24.0)),
+            ("06_elite_v3_dread_mininuke", WarheadVfxKind::MiniMushroom, WarheadBlastProfile::from_warhead(200, 2.4), false, 0.85, Vec3::new(24.0, 5.0, 36.0), Vec3::new(24.0, 1.9, 24.0)),
+            ("07_reactor_nanrct_nukeanim", WarheadVfxKind::ReactorMeltdown, WarheadBlastProfile::from_warhead(320, 3.8), false, 1.05, Vec3::new(24.0, 7.0, 42.0), Vec3::new(24.0, 2.8, 24.0)),
+            ("08_nuke_missile_nukeanim", WarheadVfxKind::NukeMushroom, WarheadBlastProfile::from_warhead(600, 6.0), false, 1.25, Vec3::new(24.0, 10.2, 52.0), Vec3::new(24.0, 4.5, 24.0)),
+            ("09_demotruck_demtexp", WarheadVfxKind::DemoTruckBlast, WarheadBlastProfile::from_warhead(300, 3.0), false, 0.36, Vec3::new(24.0, 5.2, 34.0), Vec3::new(24.0, 0.9, 24.0)),
+            ("10_apoc_hit_apocexp", WarheadVfxKind::ApocHit, WarheadBlastProfile::from_warhead(130, 0.9), false, 0.14, Vec3::new(24.0, 2.1, 28.6), Vec3::new(24.0, 0.52, 24.0)),
+            ("11_elite_cannon_vtexplod", WarheadVfxKind::EliteCannonBlast, WarheadBlastProfile::from_warhead(120, 1.0), false, 0.28, Vec3::new(24.0, 2.6, 29.8), Vec3::new(24.0, 0.72, 24.0)),
+            ("12_flak_burst_smkpuff", WarheadVfxKind::FlakBurst, WarheadBlastProfile::from_warhead(60, 1.2), false, 0.24, Vec3::new(24.0, 2.4, 29.2), Vec3::new(24.0, 0.25, 24.0)),
+            ("13_tesla_impact_tstimpct", WarheadVfxKind::TeslaImpact, WarheadBlastProfile::from_warhead(100, 0.6), false, 0.08, Vec3::new(24.0, 1.9, 28.2), Vec3::new(24.0, 0.42, 24.0)),
+            ("14_iron_curtain_ironfx", WarheadVfxKind::IronCurtainPulse, WarheadBlastProfile::from_warhead(120, 1.5), false, 0.32, Vec3::new(24.0, 4.6, 30.8), Vec3::new(24.0, 0.15, 24.0)),
+            ("15_chaos_gas_cdgas", WarheadVfxKind::ChaosGas, WarheadBlastProfile::from_warhead(80, 1.5), false, 0.48, Vec3::new(24.0, 6.2, 31.8), Vec3::new(24.0, 0.20, 24.0)),
+            ("16_mind_control_yuricntl", WarheadVfxKind::MindControlRing, WarheadBlastProfile::from_warhead(80, 1.2), false, 0.32, Vec3::new(24.0, 4.4, 30.5), Vec3::new(24.0, 0.35, 24.0)),
+        ];
+        let mut tiles = Vec::new();
+        for &(name, kind, profile, is_water, sim_time, eye, target) in cases {
+            let (terrain, grid) = make_scene(is_water);
+            renderer.begin_3d_frame();
+            renderer.terrain_cache = None;
+            renderer.ensure_terrain_mesh(device, &grid, Some(&terrain), None, &atlas);
+            let fog_info = renderer.ensure_fog_texture(device, queue, None, None, Some(&terrain), None, false, false, 0.0);
+
+            let mut vfx = Vfx3dState::default();
+            vfx.begin_frame(0.0, Some(&terrain));
+            vfx.spawn_warhead_vfx(kind, Vec3::new(24.0, 0.05, 24.0), Vec3::Y, profile, Some(&terrain));
+            let steps = (sim_time / 0.033).ceil().max(1.0) as usize;
+            for s in 1..=steps {
+                vfx.begin_frame((s as f64) * 0.033, Some(&terrain));
+            }
+            let view = Mat4::look_at_rh(eye, target, Vec3::Y);
+            let vp = Mat4::perspective_rh(50f32.to_radians(), w as f32 / h as f32, 0.1, 400.0) * view;
+            let inv_v = view.inverse();
+            let right = inv_v.x_axis.truncate();
+            let up = inv_v.y_axis.truncate();
+            let mut solid = Vec::new();
+            let mut alpha = Vec::new();
+            let mut add = Vec::new();
+            vfx.append_geometry(right, up, &mut solid, &mut alpha, &mut add);
+
+            let pack = renderer.mc_shaderpacks.active().clone();
+            let env = renderer.mc_env().clone();
+            let cel = env.compute_celestial(&pack);
+            let mut cam = Camera3DUniform {
+                view_proj: vp.to_cols_array_2d(),
+                inv_view_proj: vp.inverse().to_cols_array_2d(),
+                camera_right: [right.x, right.y, right.z, 0.0],
+                camera_up: [up.x, up.y, up.z, 0.0],
+                sun_dir: cel.light_dir,
+                params: [0.89, 0.14, 0.48, 0.68],
+                fog_info,
+                sky_params: [12.0, 6.0, cel.sky_ambient, 0.0],
+                water: Default::default(),
+                combat: Default::default(),
+                mc_env: [pack.cloud_density, pack.water_reflect_boost, pack.foliage_wind, env.weather.as_f32()],
+                mc_fx: [0.0, 0.0, 0.0, if pack.enabled { 1.0 } else { 0.0 }],
+                mc_sky: [env.time_of_day_hours, cel.daylight, cel.twilight, pack.style_id()],
+                mc_sun_pos: [cel.true_sun_dir[0], cel.true_sun_dir[1], cel.true_sun_dir[2], cel.sun_elevation],
+                mc_light_col: [cel.key_light_rgb[0], cel.key_light_rgb[1], cel.key_light_rgb[2], cel.key_light_strength],
+                mc_fog: [pack.fog_density, 1.0, env.puddle_strength, 0.0],
+                mc_wonders: [env.aurora_strength, env.milkyway_strength, 1.0, env.terrain_relief],
+                mc_water: [pack.water_wave_freq, pack.water_wave_amp, pack.water_wave_speed, pack.water_caustics],
+                mc_atmos: [pack.cloud_height, pack.cloud_speed, pack.star_brightness, pack.night_brightness],
+                mc_pack_sky: [0.36, 0.62, 0.96, 0.85],
+                mc_pack_horizon: [0.72, 0.84, 0.96, 1.0],
+                mc_pack_dusk: [1.0, 0.56, 0.28, 1.0],
+                mc_pack_night: [0.05, 0.10, 0.22, 0.0],
+                mc_pack_water: [0.16, 0.44, 0.58, 1.0],
+                mc_pack_water2: [0.20, 1.0, 0.0, 1.0],
+                mc_pack_cloud: [0.0, 0.0, 1.0, 1.0],
+                mc_pack_star: [1.0, 0.35, 0.35, 0.25],
+                mc_pack_ambient: [0.58, 0.72, 0.94, 0.0],
+            };
+            cam.apply_pack_optics(&pack);
+            cam.water.eye = eye.extend(1.0).to_array();
+            vfx.combat_lights(&mut cam.combat, target, |_| true);
+            let mut enc = device.create_command_encoder(&Default::default());
+            renderer.render_pass(
+                device, queue, &mut enc,
+                &color.create_view(&Default::default()),
+                &depth.create_view(&Default::default()),
+                [0, 0, w, h], &cam, (target, 28.0),
+                Some(&atlas), None, None,
+                &[], &[], &[], &[],
+                &solid, &alpha, &add, &[], &[],
+            );
+            let read = gpu.read(&mut enc, &color);
+            let px = gpu.finish(enc, &[read], [w, h]).remove(0);
+            let img = image::RgbaImage::from_raw(w, h, px).unwrap();
+            let p = out_dir.join(format!("{name}.png"));
+            img.save(&p).unwrap();
+            eprintln!("[VFX Showcase] Saved {}", p.display());
+            tiles.push(img);
+        }
+        let tw = 640u32;
+        let th = 360u32;
+        let mut sheet = image::RgbaImage::new(tw * 4, th * 2);
+        for (i, tile) in tiles.iter().take(8).enumerate() {
+            let resized = image::imageops::resize(tile, tw, th, image::imageops::FilterType::Triangle);
+            image::imageops::overlay(&mut sheet, &resized, (((i % 4) as u32) * tw) as i64, (((i / 4) as u32) * th) as i64);
+        }
+        let sheet_p = out_dir.join("vfx_3d_showcase_sheet.png");
+        sheet.save(&sheet_p).unwrap();
+        eprintln!("[VFX Showcase] Saved {}", sheet_p.display());
+        if tiles.len() > 8 {
+            let mut spec_sheet = image::RgbaImage::new(tw * 4, th * 2);
+            for (i, tile) in tiles.iter().skip(8).take(8).enumerate() {
+                let resized = image::imageops::resize(tile, tw, th, image::imageops::FilterType::Triangle);
+                image::imageops::overlay(&mut spec_sheet, &resized, (((i % 4) as u32) * tw) as i64, (((i / 4) as u32) * th) as i64);
+            }
+            let spec_p = out_dir.join("vfx_special_sheet.png");
+            spec_sheet.save(&spec_p).unwrap();
+            eprintln!("[VFX Showcase] Saved {}", spec_p.display());
+        }
     }
 
     /// Visual probe for the 3D Procedural Noise Outer-Map Terrain + 1080p RTX 5060 GPU Performance Benchmark.

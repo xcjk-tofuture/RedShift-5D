@@ -42,6 +42,7 @@ struct McPostUniform {
 @group(0) @binding(3) var s_lin: sampler;
 @group(0) @binding(4) var t_depth: texture_depth_2d;
 @group(0) @binding(5) var t_vm_depth: texture_depth_2d;
+@group(0) @binding(6) var s_depth: sampler;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -109,15 +110,11 @@ fn sample_bloom_tex(uv: vec2<f32>) -> vec3<f32> {
 }
 
 fn load_depth_uv(uv: vec2<f32>) -> f32 {
-    let dims = vec2<i32>(textureDimensions(t_depth));
-    let px = clamp(vec2<i32>(uv * vec2<f32>(dims)), vec2<i32>(0), dims - vec2<i32>(1));
-    return textureLoad(t_depth, px, 0);
+    return textureSampleLevel(t_depth, s_depth, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0);
 }
 
 fn load_vm_depth_uv(uv: vec2<f32>) -> f32 {
-    let dims = vec2<i32>(textureDimensions(t_vm_depth));
-    let px = clamp(vec2<i32>(uv * vec2<f32>(dims)), vec2<i32>(0), dims - vec2<i32>(1));
-    return textureLoad(t_vm_depth, px, 0);
+    return textureSampleLevel(t_vm_depth, s_depth, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0);
 }
 
 fn reconstruct_world_pos(uv: vec2<f32>, raw_d: f32) -> vec3<f32> {
@@ -531,22 +528,12 @@ fn fs_mc_composite(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // 4. True 3D World-Distance Exponential Aerial Perspective Fog
-    // Applied identically to BOTH playable terrain/water AND outer infinite landscape/ocean,
-    // kept crisp and clear near/mid-range so extended outer terrain stays visible (never pea-soup!).
-    // Disabled on Lunar vacuum maps (`theater > 3.5`) so craters meet starry black space cleanly.
-    let fog_dens = u.atmos.x;
-    if fog_dens > 0.002 && has_fog_surface && u.shadow_tint.w <= 3.5 {
-        let fog_start = 26.0;
-        let eff_dist = max(world_dist - fog_start, 0.0);
-        let height_atten = exp(-max(w_pos.y - 0.5, 0.0) * 0.14);
-        let weather_boost = 1.0 + twilight * 0.35 + u.celestial.w * 0.75;
-        let haze = clamp((1.0 - exp(-eff_dist * fog_dens * 0.052 * weather_boost)) * height_atten * horizon_fog_w, 0.0, 0.68);
-        // Subtle warm Mie sun scatter into distant aerial haze (always linearize CPU sRGB fog_color)
-        let sun_scatter = exp(-length(u.sun.xy - in.uv) * 2.2) * sun_vis * (0.16 + twilight * 0.36);
-        let fog_rgb = pow(max(u.fog_color.rgb, vec3<f32>(0.0)), vec3<f32>(2.2)) + glow_tint * sun_scatter * 0.20;
-        col = mix(col, fog_rgb, haze);
-    }
+    // 4. Redundant post-pass aerial fog removed: `fs_terrain`, `fs_outer_terrain`, `fs_voxel`,
+    // and `fs_mesh` already apply true 3D per-fragment `mc_aerial_fog(world_pos, ...)`. Applying
+    // a second pass from the opaque depth buffer double-fogged distant terrain AND sliced a hard
+    // horizontal white bar across non-depth-writing smoke/fire/mushroom clouds at the horizon!
+    _ = has_fog_surface;
+    _ = horizon_fog_w;
 
     // 5. Exposure & filmic tone mapping
     col *= u.grade.x;
@@ -555,6 +542,12 @@ fn fs_mc_composite(in: VsOut) -> @location(0) vec4<f32> {
     // 6. Contrast around mid-grey
     let contrast = u.grade.y;
     col = clamp((col - vec3<f32>(0.18)) * contrast + vec3<f32>(0.18), vec3<f32>(0.0), vec3<f32>(1.0));
+
+    // 6b. User midtone Gamma curve (lifts dark shadows without blowing out highlights)
+    let user_gamma = select(1.0, clamp(u.fps_lens.z, 0.5, 2.0), u.fps_lens.z > 0.05);
+    if abs(user_gamma - 1.0) > 0.005 {
+        col = pow(max(col, vec3<f32>(0.0)), vec3<f32>(1.0 / user_gamma));
+    }
 
     // 7. Split-tone cool shadows / warm sunlit highlights
     let l = luma(col);
@@ -603,59 +596,27 @@ fn fs_mc_composite(in: VsOut) -> @location(0) vec4<f32> {
             let cool_mul = mix(1.0, 0.92, w_int * select(0.5, 0.85, is_storm));
             col *= vec3<f32>(cool_mul * 0.96, cool_mul * 0.98, 1.0);
 
-            if !is_vm_px && pole_fade > 0.01 {
-                let dense = select(0.32, 0.48, is_storm) * w_int;
-                let slant = select(0.28, 0.52, is_storm);
-                var rain_acc = 0.0;
-                // 4 concentric 3D cylindrical shells occluded strictly against real world geometry depth!
-                let occ0 = smoothstep(2.6, 4.0, eff_world_d);
-                let occ1 = smoothstep(6.8, 8.8, eff_world_d);
-                let occ2 = smoothstep(13.2, 16.0, eff_world_d);
-                let occ3 = smoothstep(22.5, 27.0, eff_world_d);
-                if occ0 > 0.005 {
-                    rain_acc += rain_sheet_3d(az, y_slope, u.eye_pos.xyz, w_time, 3.6, 112.0, 1.48, 22.0, slant, dense * 0.68, 0.13) * 0.12 * occ0;
-                }
-                if occ1 > 0.005 {
-                    rain_acc += rain_sheet_3d(az, y_slope, u.eye_pos.xyz, w_time, 8.2, 168.0, 0.96, 17.5, slant, dense * 0.86, 1.47) * 0.10 * occ1;
-                }
-                if occ2 > 0.005 {
-                    rain_acc += rain_sheet_3d(az, y_slope, u.eye_pos.xyz, w_time, 15.0, 228.0, 0.64, 13.8, slant, dense * 0.92, 2.81) * 0.08 * occ2;
-                }
-                if occ3 > 0.005 {
-                    rain_acc += rain_sheet_3d(az, y_slope, u.eye_pos.xyz, w_time, 26.0, 296.0, 0.44, 10.6, slant, dense * 0.82, 4.19) * 0.06 * occ3;
-                }
-                let rain_lit = mix(vec3<f32>(0.28, 0.36, 0.50), vec3<f32>(0.76, 0.84, 0.94), daylight)
-                    + vec3<f32>(0.24, 0.34, 0.54) * w_flash;
-                col += rain_lit * rain_acc * pole_fade;
-            }
+            // Curved cylindrical screen-space rain shells removed: real 3D straight world-space
+            // rain streaks are now rendered directly inside the battlefield geometry pass (`view_3d.rs`),
+            // so rain NEVER curves at oblique RTS angles and NEVER sticks in front of the camera lens!
+            _ = pole_fade;
+            _ = az;
+            _ = y_slope;
+            _ = w_time;
             if w_flash > 0.01 {
                 col += vec3<f32>(0.18, 0.26, 0.44) * w_flash * 0.05;
             }
         } else {
-            // 3D Depth-Occluded Snowfall (automatically triggered on Snow maps when Rain/Storm is active!)
+            // Distant atmospheric snow mist (real 3D world-space snowflakes render in `view_3d.rs`!)
             let snow_mist = clamp((1.0 - exp(-max(eff_world_d - 10.0, 0.0) * 0.016 * w_int)) * 0.28, 0.0, 0.30);
             let snow_fog_col = mix(vec3<f32>(0.12, 0.16, 0.24), vec3<f32>(0.76, 0.82, 0.90), daylight);
             if !is_vm_px {
                 col = mix(col, snow_fog_col, snow_mist);
             }
-            if !is_vm_px && pole_fade > 0.01 {
-                let dense = select(0.28, 0.44, is_storm) * w_int;
-                var snow_acc = 0.0;
-                if eff_world_d > 3.0 {
-                    snow_acc += snow_sheet_3d(az, y_slope, u.eye_pos.xyz, w_time, 3.5, 28.0, 1.55, dense * 0.85, 0.21) * 0.52;
-                }
-                if eff_world_d > 7.5 {
-                    snow_acc += snow_sheet_3d(az, y_slope, u.eye_pos.xyz, w_time, 8.0, 56.0, 1.25, dense * 0.95, 1.63) * 0.40;
-                }
-                if eff_world_d > 14.0 {
-                    snow_acc += snow_sheet_3d(az, y_slope, u.eye_pos.xyz, w_time, 15.0, 92.0, 1.00, dense * 0.85, 3.07) * 0.28;
-                }
-                if eff_world_d > 24.0 {
-                    snow_acc += snow_sheet_3d(az, y_slope, u.eye_pos.xyz, w_time, 26.0, 138.0, 0.82, dense * 0.72, 4.53) * 0.18;
-                }
-                let flake_col = mix(vec3<f32>(0.48, 0.58, 0.76), vec3<f32>(0.96, 0.98, 1.0), daylight);
-                col += flake_col * snow_acc * pole_fade;
-            }
+            _ = pole_fade;
+            _ = az;
+            _ = y_slope;
+            _ = w_time;
         }
     }
 
@@ -798,7 +759,8 @@ fn fxaa_pass(uv: vec2<f32>, texel: vec2<f32>) -> vec3<f32> {
 @fragment
 fn fs_fxaa_cas(in: VsOut) -> @location(0) vec4<f32> {
     let texel = vec2<f32>(u.screen_info.x, u.screen_info.y);
-    let center = fxaa_pass(in.uv, texel);
+    let fxaa_on = u.bloom.w > 0.5;
+    let center = select(sample_perceptual(in.uv), fxaa_pass(in.uv, texel), fxaa_on);
     let raw_d = load_depth_uv(in.uv);
     let is_sky = raw_d >= 0.99999;
 

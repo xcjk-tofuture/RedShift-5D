@@ -1172,6 +1172,14 @@ impl AssetManager {
         named.archive.get_by_id(entry_id)
     }
 
+    /// Zero-fault archive handle lookup: clones the `Arc<Mmap>` subrange without
+    /// touching mapped pages or triggering loose-file disk reads. Suitable for
+    /// handing off to a background prefault worker.
+    pub fn get_archive_shared(&self, name: &str) -> Option<SharedBytes> {
+        let (named, entry_id) = self.lookup_asset_entry(name)?;
+        named.archive.get_shared_by_id(entry_id)
+    }
+
     /// Look up a file by name and return both the bytes and source archive name.
     pub fn get_with_source(&self, name: &str) -> Option<(Vec<u8>, String)> {
         let (bytes, source) = self.get_with_source_ref(name)?;

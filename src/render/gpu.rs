@@ -493,6 +493,7 @@ impl GpuContext {
             wgpu::Features::empty()
         } else {
             super::gpu_timer::GpuTimer::features(&adapter)
+                | (adapter.features() & wgpu::Features::PIPELINE_CACHE)
         };
         // The two calls below are the driver's, and an old one can hang in
         // either: an Intel HD 620's 2017 Vulkan driver never returned from

@@ -163,6 +163,11 @@ fn handle_hotkey_pressed_inner(
         crate::app::input::camera_3d::toggle_mc_shader_ui(state);
         return;
     }
+    if physical_code == KeyCode::Escape && state.match_state.input.camera_3d.unit_help_open {
+        state.match_state.input.camera_3d.unit_help_open = false;
+        state.platform.window.request_redraw();
+        return;
+    }
     if matches!(physical_code, KeyCode::Escape | KeyCode::Backquote)
         && crate::app::input::control_modes::cancel_pending_order(state)
     {
@@ -190,16 +195,28 @@ fn handle_hotkey_pressed_inner(
         crate::app::input::camera_3d::toggle_3d_mode(state);
         return;
     }
-    if physical_code == KeyCode::F4 {
-        crate::app::input::camera_3d::toggle_3d_fog(state);
+    if physical_code == KeyCode::F4 && state.match_state.input.camera_3d.enabled {
+        if state.match_state.input.camera_3d.fps_active {
+            crate::app::input::camera_3d::toggle_fps_third_person(state);
+        } else {
+            crate::app::input::camera_3d::toggle_3d_projection(state);
+        }
+        return;
+    }
+    if physical_code == KeyCode::F5 && state.match_state.input.camera_3d.enabled {
+        if state.match_state.input.hotkey_modifiers.shift_key() {
+            crate::app::input::camera_3d::cycle_mc_shaderpack(state);
+        } else {
+            crate::app::input::camera_3d::cycle_render_style_3d(state);
+        }
         return;
     }
     if physical_code == KeyCode::F6 {
-        crate::app::input::camera_3d::toggle_damage_popups(state);
+        crate::app::input::camera_3d::toggle_3d_fog(state);
         return;
     }
-    if physical_code == KeyCode::F7 && state.match_state.input.camera_3d.enabled {
-        crate::app::input::camera_3d::cycle_render_style_3d(state);
+    if physical_code == KeyCode::F7 {
+        crate::app::input::camera_3d::toggle_damage_popups(state);
         return;
     }
     if physical_code == KeyCode::F8 && state.match_state.input.camera_3d.enabled {
@@ -248,10 +265,6 @@ fn handle_hotkey_pressed_inner(
             }
             KeyCode::KeyM => {
                 crate::app::input::camera_3d::toggle_fps_radar_hud(state);
-                return;
-            }
-            KeyCode::F5 => {
-                crate::app::input::camera_3d::toggle_fps_third_person(state);
                 return;
             }
             KeyCode::Equal | KeyCode::NumpadAdd => {

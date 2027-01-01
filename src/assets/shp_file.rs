@@ -221,6 +221,23 @@ impl ShpFile {
         }))
     }
 
+    /// Fold [`Self::frame_bounds_from_bytes`] across every declared frame with a
+    /// single header parse (`O(N)` instead of `O(N^2)`).
+    pub fn union_frame_bounds_from_bytes(
+        data: &[u8],
+        accumulated: &mut Option<[i32; 4]>,
+    ) -> Result<(), AssetError> {
+        let headers = ShpHeaders::parse(data)?;
+        let count = (headers.frame_count as i16).max(0) as usize;
+        for header in headers.frames.iter().take(count) {
+            crate::util::rect::union_native_draw_bounds(
+                accumulated,
+                frame_rectangle(header).map(|word| i32::from(word as i16)),
+            );
+        }
+        Ok(())
+    }
+
     /// `SHPStruct::GetColor @ 0x0069E860` returns the frame header's raw RGB
     /// bytes without translating through a palette. An invalid frame index
     /// returns `(0,0,0)`, matching its initialized default result.

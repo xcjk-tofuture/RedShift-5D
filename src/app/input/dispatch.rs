@@ -216,6 +216,9 @@ fn handle_mouse_input_inner(state: &mut AppState, button: MouseButton, btn_state
     if crate::app::presentation::mc_shader_ui::handle_mouse(state, button, pressed) {
         return;
     }
+    if crate::app::presentation::unit_help::handle_mouse(state, button, pressed) {
+        return;
+    }
     if super::control_modes::hud_mouse(state, button, pressed)
         || super::control_modes::target_mouse(state, button, pressed)
     {

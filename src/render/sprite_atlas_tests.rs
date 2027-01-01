@@ -102,6 +102,7 @@ fn empty_upload(initial: bool) -> ShpAtlasUpload {
         building_type_bounds: HashMap::new(),
         shp_files: HashMap::new(),
         projectile_files: HashMap::new(),
+        covered_projectile_colors: HashSet::new(),
         new_objects: HashSet::new(),
         new_remaps: HashSet::new(),
         load_harvest_overlay: false,
@@ -474,7 +475,7 @@ fn retail_shp_vehicle_keys_include_the_native_embedded_shadow_half() {
             .get(&(ShpImageKind::Object, type_id.to_owned()))
             .and_then(Option::as_ref)
             .expect("Unit keys retain the actual physical SHP for shadow frame selection");
-        assert_eq!(source.shp.frames.len(), count);
+        assert_eq!(usize::from(source.1), count);
         assert_eq!(
             rules.object(type_id).unwrap().no_shadow,
             no_shadow,
@@ -992,9 +993,7 @@ fn gate_structure_keys_cover_every_stage_and_damaged_stage_frame() {
         sources[&(ShpImageKind::Object, "GAGATE_A".to_owned())]
             .as_ref()
             .expect("gate body SHP is the shadow half's owner")
-            .shp
-            .frames
-            .len(),
+            .1,
         42
     );
 
@@ -1313,12 +1312,12 @@ fn raw_infantry_atlas_keeps_guard_and_actions_without_sequence_kinds() {
             Some(&rules),
             Some(&art),
         );
-        assert_eq!(sources.len(), 1, "one decoded source for both colours");
+        assert_eq!(sources.len(), 1, "one resolved source for both colours");
         let source = sources[&(ShpImageKind::Object, "RAWGI".to_owned())]
             .as_ref()
             .unwrap();
-        assert_eq!(source.found_name, "BOUNDGI.SHP", "rules Image binding");
-        assert_eq!(source.shp.frames.len(), 2);
+        assert_eq!(source.0.name, "BOUNDGI.SHP", "rules Image binding");
+        assert_eq!(source.1, 2);
         for color in colors {
             let frames: HashSet<_> = needed
                 .iter()
@@ -1367,9 +1366,7 @@ fn raw_infantry_atlas_bounds_signed_records_without_aliasing_indices() {
             sources[&(ShpImageKind::Object, "RAWGI".to_owned())]
                 .as_ref()
                 .unwrap()
-                .shp
-                .frames
-                .len(),
+                .1,
             2
         );
         assert_eq!(
@@ -3863,8 +3860,14 @@ fn retail_spy_atlas_loads_its_default_disguise_without_a_real_infantryman() {
         needed.contains(&key),
         "the draw-selected disguise frame must be resident"
     );
+    let decoded = ShpSource::decode(
+        source.0.data.clone(),
+        source.0.name.clone(),
+        source.0.draw_offsets,
+    )
+    .expect("disguise SHP must decode");
     let sprite = render_shp_key(
-        source,
+        &decoded,
         &theater.unit_palette,
         true,
         &key,
